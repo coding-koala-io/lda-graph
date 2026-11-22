@@ -4,6 +4,12 @@ Not affiliated with or endorsed by Optimizely.
 
 All notable changes are documented here, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and semantic versioning.
 
+## [Unreleased]
+
+### Added
+
+- Registered webhooks receive matching document and bulk content events, including publishes, unpublishes, deletions and data purges. Webhook filters support exact equality (`eq`) and membership in a list (`in`). A condition with any other operator fails to match. Delivery runs asynchronously with bounded retries.
+
 ## [1.4.1] - 2026-11-20
 
 ### Fixed

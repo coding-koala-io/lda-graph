@@ -2,9 +2,29 @@ import {randomUUID} from 'node:crypto';
 import {parseJson} from './http-utils.js';
 import {extractText} from './extract.js';
 import {documentHasType} from './content-sources.js';
+import {documentsForUpdate, queueBulkChanges, queueWebhooks} from './webhook-sender.js';
 const ownValue = (object, key) => Object.hasOwn(object, key) ? object[key] : undefined;
 const wireJob = ({ts, ogJobId, ...job}) => job;
 const wireJournal = ({ts, ...journal}) => journal;
+
+function clearSlotDocuments(store, target) {
+  const previous = target.docs;
+  target.docs = {};
+  delete store.state.slots.old;
+  delete store.state.metadata.oldSlotSince;
+  if (store.state.webhooks.length) {
+    queueBulkChanges(store, Object.values(previous).map(({normalized}) => [normalized]));
+  }
+}
+
+function deleteMatchingDocuments(store, slot, matches) {
+  const changes = [];
+  const onChange = store.state.webhooks.length ? (_, before) => changes.push([before]) : undefined;
+  for (const [id, record] of Object.entries(store.slot(slot).docs)) {
+    if (matches(record.normalized)) store.delete(id, {slot, onChange});
+  }
+  queueBulkChanges(store, changes);
+}
 
 function keyedTypes(types) {
   if (!Array.isArray(types)) return types;
@@ -43,19 +63,32 @@ export async function handleProtocol({path, method, url, text, bytes, headers, s
       const names = new Set(Object.keys(ownValue(target.types, source)?.contentTypes ?? {}));
       delete target.types[source];
       if (url.searchParams.get('mode') === 'reset') {
-        if (source === 'default') { target.docs = {}; delete store.state.slots.old; delete store.state.metadata.oldSlotSince; }
-        else for (const [id, record] of Object.entries(target.docs)) if (documentHasType(record.normalized, names)) store.delete(id, {slot});
+        if (source === 'default') clearSlotDocuments(store, target);
+        else deleteMatchingDocuments(store, slot, doc => documentHasType(doc, names));
       }
       store.changed(); rebuild(); return send(200, {});
     }
   }
-  if (method === 'DELETE' && path === '/api/content/v2/data') { store.slot(slot, true).docs = {}; delete store.state.slots.old; delete store.state.metadata.oldSlotSince; store.changed(); return send(200, {}); }
+  if (method === 'DELETE' && path === '/api/content/v2/data') {
+    clearSlotDocuments(store, store.slot(slot, true));
+    store.changed();
+    return send(200, {});
+  }
   if (method === 'POST' && path === '/_stream') {
-    const journalId = store.stream(text, slot); const journal = store.state.journals[journalId]; diagnostic.ops = journal.itemCount ?? journal.items.length; diagnostic.journal = journalId;
+    const documents = [];
+    const journalId = store.stream(text, slot, store.state.webhooks.length ?
+      (after, before) => { for (const doc of documentsForUpdate(after, before)) documents.push(doc); } : undefined);
+    const journal = store.state.journals[journalId]; diagnostic.ops = journal.itemCount ?? journal.items.length; diagnostic.journal = journalId;
+    queueWebhooks(store, {subject: 'bulk', action: 'completed'}, {journalId}, documents);
     return send(200, {journalId});
   }
   if (method === 'POST' && path.startsWith('/_doc/')) {
-    const result = store.upsert(decodeURIComponent(path.slice(6)), parseJson(text), {slot: url.searchParams.get('version') === 'new' ? 'new' : slot, locale: url.searchParams.get('language_routing') ?? undefined, snapshotTime: headers.snapshottime});
+    const id = decodeURIComponent(path.slice(6));
+    const targetSlot = url.searchParams.get('version') === 'new' ? 'new' : slot;
+    const onChange = store.state.webhooks.length ? (after, before) => {
+      queueWebhooks(store, {subject: 'doc', action: 'updated'}, {docId: id}, documentsForUpdate(after, before));
+    } : undefined;
+    const result = store.upsert(id, parseJson(text), {slot: targetSlot, locale: url.searchParams.get('language_routing') ?? undefined, snapshotTime: headers.snapshottime, onChange});
     return send(200, {result: result.Result});
   }
   if (method === 'POST' && path === '/journal/indexing') { store.addJob(parseJson(text), headers['og-job-id']); return send(200, {}); }
@@ -73,7 +106,7 @@ export async function handleProtocol({path, method, url, text, bytes, headers, s
   }
   if (method === 'DELETE' && path === '/account') {
     const locale = (url.searchParams.get('language_routing') ?? '').toLowerCase();
-    for (const [id, record] of Object.entries(store.slot(slot).docs)) if ((record.normalized._metadata?.locale ?? '').toLowerCase() === locale) store.delete(id, {slot});
+    deleteMatchingDocuments(store, slot, doc => (doc._metadata?.locale ?? '').toLowerCase() === locale);
     return send(200, {});
   }
   if (method === 'POST' && path === '/extract') {

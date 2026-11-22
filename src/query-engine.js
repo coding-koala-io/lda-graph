@@ -1,5 +1,5 @@
 import {candidatesFor} from './indexes.js';
-import {comparable, fulltextValues, valuesAt, stripHtml} from './normalize.js';
+import {comparable, documentStatus, fulltextValues, valuesAt, stripHtml} from './normalize.js';
 import {isAdditionalSourceDocument, isCms12Document} from './content-sources.js';
 
 export const QUERY_INFO = Symbol('queryInfo');
@@ -336,7 +336,7 @@ export function visibleRecord(record, context, store) {
     const doc = record.normalized; const meta = doc._metadata ?? {};
     const privilegedRead = auth === 'basic' || auth === 'preview';
     const acl = Array.isArray(doc._rbac) && doc._rbac.every(r => typeof r === 'string') ? doc._rbac : [];
-    const published = (meta.status ?? doc.Status) === 'Published' || (meta.status == null && store && isAdditionalSourceDocument(doc, store.slot(context.slot).types));
+    const published = documentStatus(doc) === 'Published' || (meta.status == null && store && isAdditionalSourceDocument(doc, store.slot(context.slot).types));
     if (!privilegedRead && (!published || !acl.includes('r:Everyone:Read') || doc._deleted)) return false;
     if (privilegedRead && doc._deleted && headers['cg-include-deleted'] !== 'true') return false;
     if (auth === 'preview' || (auth === 'basic' && (headers['cg-roles'] != null || headers['cg-username'] != null))) {

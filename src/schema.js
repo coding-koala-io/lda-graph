@@ -8,6 +8,7 @@ import {effectiveModel} from './model.js';
 import {evaluateQuery, highlights, facets, autocomplete, visibleRecord} from './query-engine.js';
 import {collectFields} from 'graphql/execution/collectFields.js';
 import {getArgumentValues} from 'graphql/execution/values.js';
+import {queueSlotChanges} from './webhook-sender.js';
 
 /** CMS interface naming, preserving leading underscore. */
 export const interfaceName = name => name.startsWith('_') ? `_I${name.slice(1)}` : `I${name}`;
@@ -336,7 +337,11 @@ function constructSchema(model, store, onMutation) {
     type: GraphQLString, ...(mutation !== 'abandonSlot' ? {args: {languages: {type: new GraphQLList(GraphQLString)}}} : {}),
     resolve: (_, args, context) => {
       if (context.auth !== 'basic') throw new Error('Basic authentication is required for mutations');
-      const result = store.mutate(mutation); onMutation(); return result;
+      const previous = store.state.docs;
+      const result = store.mutate(mutation);
+      onMutation();
+      queueSlotChanges(store, previous);
+      return result;
     },
   };
   return new GraphQLSchema({query: new GraphQLObjectType({name: name('Query'), fields: queryFields}), mutation: new GraphQLObjectType({name: name('Mutation'), fields: mutationFields}), types: [...outputs.values(), ...fallback.values()]});
