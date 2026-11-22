@@ -3,6 +3,10 @@ export function fieldName(key) {
   return key.replace(/___(searchable|skip)$/, '').replace(/\$\$[^$]+$/, '');
 }
 
+export function documentStatus(doc) {
+  return doc?._metadata?.status ?? doc?.Status;
+}
+
 /** GUID equality accepts both N and D formats; other strings remain exact. */
 export function comparable(value) {
   if (typeof value !== 'string') return value;

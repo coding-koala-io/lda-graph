@@ -44,9 +44,10 @@ export function createServer(options = {}) {
       const headers = {...request.headers}; if (headers.authorization) headers.authorization = headers.authorization.split(/\s+/)[0];
       const byteLength = body => Buffer.byteLength(typeof body === 'string' ? body : JSON.stringify(body) ?? '');
       const safeUrl = redactUrl(request.url);
+      const logBodies = config.logBodies && !diagnostic.suppressBodies;
       const entry = {ts: new Date((config.now ?? Date.now)()).toISOString(), method: request.method, url: safeUrl, status: response.statusCode, ms: Math.round(performance.now() - started), headers,
-        reqBody: config.logBodies ? truncate(reqBody) : null, resBody: config.logBodies ? truncate(resBody) : null,
-        reqTruncated: config.logBodies && byteLength(reqBody) > 65536, resTruncated: config.logBodies && byteLength(resBody) > 65536,
+        reqBody: logBodies ? truncate(reqBody) : null, resBody: logBodies ? truncate(resBody) : null,
+        reqTruncated: logBodies && byteLength(reqBody) > 65536, resTruncated: logBodies && byteLength(resBody) > 65536,
         ...Object.fromEntries(['root', 'queryName', 'ops', 'journal'].filter(key => diagnostic[key] != null).map(key => [key, diagnostic[key]]))};
       const log = runtime && !diagnostic.suppressTenantLog ? runtime.log : registry.unrouted;
       log.append(entry);
@@ -61,6 +62,8 @@ export function createServer(options = {}) {
     function redirect(location) { response.setHeader('Location', location); return send(303, 'Redirecting', 'text/plain; charset=utf-8'); }
     try {
       const url = new URL(request.url, 'http://localhost'); let path = url.pathname.replace(/\/$/, '') || '/'; const method = request.method;
+      // Webhook registration URLs and headers can contain credentials (see docs/protocol.md).
+      if (path === '/api/webhooks' || path.startsWith('/api/webhooks/')) diagnostic.suppressBodies = true;
       const queryRoute = path === '/content/v2';
       const htmlRequest = method === 'GET' && queryRoute && (request.headers.accept ?? '').includes('text/html') && !url.searchParams.has('query');
       const corsRoute = queryRoute && !htmlRequest && ['GET', 'POST', 'OPTIONS'].includes(method);
