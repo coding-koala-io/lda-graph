@@ -5,7 +5,7 @@ import {product} from './product.js';
 import {Store} from './store.js';
 import {buildSchema} from './schema.js';
 import {mergeSourceModels} from './content-sources.js';
-import {verifyPreviewToken} from './auth.js';
+import {hmacCredentials, verifyHmac, verifyPreviewToken} from './auth.js';
 import {RequestLog} from './request-log.js';
 
 export const loopback = host => /^(localhost|\[?::1\]?|127(?:\.\d{1,3}){3}|::ffff:127(?:\.\d{1,3}){3})$/i.test(host);
@@ -200,6 +200,13 @@ export class TenantRegistry {
       this.logger.log(`[${id}] loaded store in ${(performance.now() - started).toFixed(0)} ms`);
     }
     return runtime;
+  }
+  routeHmac(authorization, method, target, bytes) {
+    const credentials = hmacCredentials(authorization);
+    if (!credentials) return null;
+    const tenant = this.entries.find(entry => entry.appKey === credentials.appKey);
+    if (!tenant || !verifyHmac(credentials, tenant.secret, method, target, bytes)) return null;
+    return {runtime: this.get(tenant.id), identity: 'hmac'};
   }
   route(headers, url, graphql = false) {
     if (this.legacy) {

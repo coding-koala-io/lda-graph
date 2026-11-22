@@ -104,7 +104,7 @@ function constructSchema(model, store, onMutation) {
     JSON: filter('JSONFilterInput', JSONScalar),
   };
   const SearchableStringFilter = input('SearchableStringFilterInput', {
-    match: {type: GraphQLString}, phrase: {type: GraphQLString}, wildcard: {type: GraphQLString}, fuzzy: {type: GraphQLString}, boost: {type: GraphQLInt}, synonyms: {type: new GraphQLList(SynonymSlot)},
+    contains: {type: GraphQLString}, match: {type: GraphQLString}, phrase: {type: GraphQLString}, wildcard: {type: GraphQLString}, fuzzy: {type: GraphQLString}, boost: {type: GraphQLInt}, synonyms: {type: new GraphQLList(SynonymSlot)},
   });
   const Facet = new GraphQLObjectType({name: name('Facet'), fields: {name: {type: GraphQLString}, count: {type: GraphQLInt}}});
   const facetArgs = {filters: {type: new GraphQLList(GraphQLString)}, limit: {type: GraphQLInt, defaultValue: 5}, orderType: {type: OrderType}, orderBy: {type: OrderBy}, ranges: {type: new GraphQLList(RangeInput)}, unit: {type: DateUnit}, value: {type: GraphQLInt}};

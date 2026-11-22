@@ -59,7 +59,7 @@ export function orderedCandidates(index, candidates, docs) {
   return [...candidates].sort((a, b) => integer(a) ? (integer(b) ? Number(a) - Number(b) : -1) : integer(b) ? 1 : index.sequence.get(a) - index.sequence.get(b));
 }
 
-export function candidatesFor(docs, type, args, onMalformed) {
+export function candidatesFor(docs, type, args, onMalformed, hasSynonyms = false) {
   const index = getIndex(docs);
   if (onMalformed) for (const record of index.malformed.values()) onMalformed(record);
   let candidates = index.byType.get(type) ?? new Set();
@@ -72,7 +72,8 @@ export function candidatesFor(docs, type, args, onMalformed) {
       if (key === '_and') { for (const child of Array.isArray(clause) ? clause : [clause]) visit(child, path); continue; }
       if (key === '_or' || key === '_not' || !clause || typeof clause !== 'object' || Array.isArray(clause)) continue;
       const next = path ? `${path}.${key}` : key;
-      if (indexedPaths.has(next)) {
+      // A synonym-enabled equality can match values outside the literal index hits.
+      if (indexedPaths.has(next) && !(hasSynonyms && clause.synonyms?.length)) {
         for (const op of ['eq', 'in']) if (clause[op] != null) {
           const values = op === 'in' && Array.isArray(clause[op]) ? clause[op] : [clause[op]];
           if (values.every(v => v == null || ['string', 'number', 'boolean'].includes(typeof v))) intersect(hits(next, values));
