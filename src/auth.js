@@ -1,4 +1,20 @@
-import {createHmac, timingSafeEqual} from 'node:crypto';
+import {createHash, createHmac, timingSafeEqual} from 'node:crypto';
+
+// HMAC and Sync content data document the header and the signed request fields.
+export function hmacCredentials(authorization) {
+  const match = /^epi-hmac\s+([^\s:]+):(\d+):([^\s:]+):([A-Za-z0-9+/]{43}=)$/i.exec(authorization ?? '');
+  if (!match) return null;
+  const [, appKey, timestamp, nonce, signature] = match;
+  return {appKey, timestamp, nonce, signature: Buffer.from(signature, 'base64')};
+}
+
+export function verifyHmac({appKey, timestamp, nonce, signature}, secret, method, target, bytes) {
+  const key = Buffer.from(secret, 'base64');
+  if (!key.length) return false;
+  const digest = createHash('md5').update(bytes).digest('base64');
+  const expected = createHmac('sha256', key).update(appKey + method + target + timestamp + nonce + digest).digest();
+  return timingSafeEqual(expected, signature);
+}
 
 /** Decode CMS preview JWTs; secret is Base64 only for HMAC, never for Basic. */
 export function verifyPreviewToken(token, {secret = '', appKey = ''} = {}) {

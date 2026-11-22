@@ -65,6 +65,8 @@ export function createServer(options = {}) {
       // Webhook registration URLs and headers can contain credentials (see docs/protocol.md).
       if (path === '/api/webhooks' || path.startsWith('/api/webhooks/')) diagnostic.suppressBodies = true;
       const queryRoute = path === '/content/v2';
+      const synonymsRoute = path === '/resources/synonyms';
+      const pinsRoute = /^\/api\/pinned\/collections(?:\/|$)/.test(path);
       const htmlRequest = method === 'GET' && queryRoute && (request.headers.accept ?? '').includes('text/html') && !url.searchParams.has('query');
       const corsRoute = queryRoute && !htmlRequest && ['GET', 'POST', 'OPTIONS'].includes(method);
       const admin = basicCredentials(request.headers.authorization);
@@ -157,24 +159,32 @@ export function createServer(options = {}) {
         const result = await explorerHtml(runtime, url.searchParams);
         return send(result.status, result.html, 'text/html; charset=utf-8');
       }
+      const signedManagement = (synonymsRoute || pinsRoute) && /^epi-hmac\s/i.test(request.headers.authorization ?? '');
+      let bytes = signedManagement ? await readBody(request) : Buffer.alloc(0);
       let identity = null;
       if (!adminRoute) {
-        const routed = registry.route(request.headers, url, queryRoute);
+        const routed = signedManagement ? registry.routeHmac(request.headers.authorization, method, request.url, bytes)
+          : registry.route(request.headers, url, queryRoute || pinsRoute);
         if (!routed) return send(401, {message: registry.legacy ? 'Invalid credentials' : 'Unknown or missing credentials'});
         runtime = routed.runtime; identity = routed.identity;
         if (runtime.busy) return send(503, {message: 'Tenant storage maintenance in progress'});
       } else if (!runtime && registry.legacy) runtime = registry.get('default', false);
       const auth = typeof identity === 'object' && identity ? identity.kind : identity;
-      const pushRoute = /^\/(api|_stream|_doc|journal|account|extract|clientlog|contenttype)(\/|$)/.test(path);
-      if (pushRoute && auth !== 'basic') return send(401, {message: 'Invalid credentials'});
+      const pushRoute = /^\/(api|_stream|_doc|journal|account|extract|clientlog|contenttype)(\/|$)/.test(path) || synonymsRoute;
+      // Synonyms and Pinned results document HMAC, and Pinned results also accepts Bearer.
+      // Pinned management writes require a current, unexpired preview token.
+      const managementAuth = auth === 'hmac' || (pinsRoute && auth === 'preview' && runtime.tenant.secret &&
+        (method === 'GET' || !identity.expired));
+      if (pushRoute && auth !== 'basic' && !managementAuth) return send(401, {message: 'Invalid credentials'});
       const queryHeaders = {...request.headers};
       if (identity && typeof identity === 'object') {
         queryHeaders['cg-username'] = encodeURIComponent(identity.username); queryHeaders['cg-roles'] = encodeURIComponent(identity.roles.join(','));
         if (identity.expired) logger.log(`[${runtime.tenant.id}] Preview token expired; lifetime ignored to match the CMS client`);
       }
-      let bytes = Buffer.alloc(0); let text = '';
+      let text = '';
       if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
-        bytes = await readBody(request); text = bytes.toString('utf8'); reqBody = path === '/extract' ? extractRequestBody(bytes) : text;
+        if (!signedManagement) bytes = await readBody(request);
+        text = bytes.toString('utf8'); reqBody = path === '/extract' ? extractRequestBody(bytes) : text;
         if (text && !['/_stream', '/extract'].includes(path)) { try { reqBody = JSON.parse(text); } catch { /* route validates */ } }
       }
       if (runtime?.busy || (runtime && !registry.find(runtime.tenant.id))) return send(503, {message: 'Tenant storage maintenance in progress'});

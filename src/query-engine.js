@@ -1,6 +1,7 @@
 import {candidatesFor} from './indexes.js';
 import {comparable, documentStatus, fulltextValues, valuesAt, stripHtml} from './normalize.js';
 import {isAdditionalSourceDocument, isCms12Document} from './content-sources.js';
+import {searchLocale} from './search-resources.js';
 
 export const QUERY_INFO = Symbol('queryInfo');
 const list = value => Array.isArray(value) ? value : [value];
@@ -197,10 +198,125 @@ function compileSearch(expected, op) {
   };
 }
 
+// Synonyms documents locale-specific slots and independent comma-separated lines.
+function synonymLookup(defaultFiles, sourceFiles, models) {
+  if (![defaultFiles, ...Object.values(sourceFiles ?? {})].some(files => Object.keys(files ?? {}).length)) return undefined;
+  const sourcesByType = new Map();
+  // The merged schema gives the first definition of a content type ownership.
+  for (const source of ['default', ...Object.keys(models).filter(source => source !== 'default')]) {
+    for (const type of Object.keys(models[source]?.contentTypes ?? {})) {
+      if (!sourcesByType.has(type)) sourcesByType.set(type, source);
+    }
+  }
+  const cache = new Map();
+  return (record, slots) => {
+    const doc = record?.normalized;
+    const locale = searchLocale(doc?._metadata?.locale);
+    const type = [doc?.__typename, ...(doc?._metadata?.types ?? [])].find(name => sourcesByType.has(name));
+    const source = sourcesByType.get(type) ?? 'default';
+    const files = source === 'default' ? defaultFiles : Object.hasOwn(sourceFiles ?? {}, source) ? sourceFiles[source] : undefined;
+    const key = JSON.stringify([source, locale, slots]);
+    if (cache.has(key)) return cache.get(key);
+    const exact = new Map();
+    const text = new Map();
+    function add(map, source, targets, replace) {
+      const entry = map.get(source) ?? {targets: new Set(), replace: false};
+      for (const target of targets) entry.targets.add(target);
+      entry.replace ||= replace;
+      map.set(source, entry);
+    }
+    for (const slot of slots) {
+      const file = files?.[`${locale}:${slot.toLowerCase()}`] ?? files?.[`standard:${slot.toLowerCase()}`] ?? '';
+      for (const line of file.split(/\r?\n/)) {
+        const [left, right] = line.split('=>');
+        const terms = part => part.split(',').map(term => term.trim()).filter(Boolean);
+        const sources = terms(left);
+        const targets = right === undefined ? sources : terms(right);
+        if (!targets.length || (right === undefined && sources.length < 2)) continue;
+        for (const source of sources) {
+          add(exact, source, targets, right !== undefined);
+          add(text, tokens(source).join(' '), targets, right !== undefined);
+        }
+      }
+    }
+    const lookup = {exact, text};
+    cache.set(key, lookup);
+    return lookup;
+  };
+}
+
+const SYNONYM_MATCH = 1;
+const DIRECT_MATCH = 2;
+const matchScore = (score, synonymRank) => synonymRank ? {match: true, score, synonymRank} : {match: true, score};
+
+function containsSynonyms(text, expected, direct) {
+  const words = tokens(expected);
+  const phrase = ` ${words.join(' ')} `;
+  const parts = [];
+  let expanded = false;
+  let replacement = false;
+  for (let start = 0; start < words.length;) {
+    let end = words.length;
+    while (end > start && !text.has(words.slice(start, end).join(' '))) end--;
+    if (end === start) {
+      parts.push(escapeRegex(words[start++]));
+      continue;
+    }
+    const source = words.slice(start, end).join(' ');
+    const {targets, replace} = text.get(source);
+    const alternatives = [...targets].map(target => tokens(target).join(' ')).filter(Boolean);
+    if (!replace) alternatives.push(source);
+    parts.push(`(?:${alternatives.map(escapeRegex).join('|')})`);
+    expanded = true;
+    replacement ||= replace;
+    start = end;
+  }
+  if (!expanded) return direct;
+  const pattern = new RegExp(`(?:^| )${parts.join(' ')}(?: |$)`, 'u');
+  return (value, words) => {
+    const haystack = words().join(' ');
+    if (!replacement && ` ${haystack} `.includes(phrase)) return matchScore(1, DIRECT_MATCH);
+    // Asking for synonyms only adds results: a plain contains match (part of a longer word) still matches directly.
+    if (!replacement) { const plain = direct(value, words); if (plain.match) return plain; }
+    const match = pattern.test(haystack);
+    return match ? matchScore(0.5, SYNONYM_MATCH) : {match: false, score: 0};
+  };
+}
+
+function withSynonyms(lookup, op, expected, direct) {
+  if (['eq', 'in', 'notEq', 'notIn'].includes(op)) {
+    const choices = list(expected).map(value => [value, lookup?.exact.get(value)]);
+    return value => {
+      // Synonyms documents case-sensitive equality, including terms without an expansion.
+      const exact = choices.some(([term, entry]) => entry ? !entry.replace && term === value : comparable(term) === comparable(value));
+      const expanded = choices.some(([, entry]) => entry?.targets.has(value));
+      if (op === 'notEq' || op === 'notIn') return {match: !exact && !expanded, score: 0};
+      if (exact) return lookup ? matchScore(1, DIRECT_MATCH) : matchScore(0);
+      return expanded ? matchScore(0.5, SYNONYM_MATCH) : {match: false, score: 0};
+    };
+  }
+  if (!lookup || !['contains', 'match', 'phrase', 'wildcard', 'fuzzy'].includes(op)) return direct;
+  const rankedDirect = (value, words) => {
+    const result = direct(value, words);
+    return result.match ? matchScore(result.score, DIRECT_MATCH) : result;
+  };
+  if (op === 'contains') return containsSynonyms(lookup.text, expected, rankedDirect);
+  const entry = lookup.text.get(tokens(expected).join(' '));
+  if (!entry) return rankedDirect;
+  const alternatives = [...entry.targets].map(term => compileSearch(term, op));
+  return (value, words) => {
+    const original = entry.replace ? null : rankedDirect(value, words);
+    if (original?.match) return original;
+    const match = alternatives.some(score => score(words()) > 0);
+    return match ? matchScore(0.5, SYNONYM_MATCH) : {match: false, score: 0};
+  };
+}
+
 /** Compile operator choices and query tokens once, retaining scalar/array semantics. */
-export function compileFilter(filter) {
+export function compileFilter(filter, synonymsFor) {
   if (!filter) return () => ({match: true, score: 0});
-  const tests = Object.entries(filter).filter(([op, v]) => v != null && !['boost', 'synonyms', 'factor', 'decay'].includes(op)).map(([op, expected]) => {
+  const operators = Object.entries(filter).filter(([op, v]) => v != null && !['boost', 'synonyms', 'factor', 'decay'].includes(op));
+  const tests = operators.map(([op, expected]) => {
     if (['match', 'phrase', 'wildcard', 'fuzzy'].includes(op)) {
       const score = compileSearch(expected, op);
       return (value, words) => { const count = score(words()); return {match: (op === 'match' || value != null) && count > 0, score: count}; };
@@ -222,6 +338,16 @@ export function compileFilter(filter) {
     }
     return v => ({match: predicate ? predicate(v) : true, score: 0});
   });
+  const slots = filter.synonyms?.filter(Boolean);
+  const byLookup = new Map();
+  function testsFor(record) {
+    if (!slots?.length) return tests;
+    const lookup = synonymsFor?.(record, slots);
+    if (!byLookup.has(lookup)) {
+      byLookup.set(lookup, operators.map(([op, expected], i) => withSynonyms(lookup, op, expected, tests[i])));
+    }
+    return byLookup.get(lookup);
+  }
   const existOnly = filter.exist != null && !Object.entries(filter).some(([k, v]) => k !== 'exist' && !['boost', 'synonyms'].includes(k) && v != null);
   const modifiers = {LOG: Math.log10, LOG1P: v => Math.log10(v + 1), LOG2P: v => Math.log10(v + 2), LN: Math.log, LN1P: Math.log1p, LN2P: v => Math.log(v + 2), SQUARE: v => v * v, SQRT: Math.sqrt, RECIPROCAL: v => 1 / v};
   const modifier = modifiers[filter.factor?.modifier];
@@ -243,55 +369,87 @@ export function compileFilter(filter) {
   const evaluate = (value, record, path, fullWords) => {
     if (Array.isArray(value)) {
       if (existOnly) return {match: present(value) === filter.exist, score: 0};
-      let match = false; let score = 0;
-      for (const v of value) { const r = evaluate(v, record, path); if (r.match) { match = true; score = Math.max(score, r.score); } }
-      return {match, score};
+      let match = false; let score = 0; let synonymRank = 0;
+      for (const v of value) {
+        const result = evaluate(v, record, path);
+        if (!result.match) continue;
+        match = true;
+        score = Math.max(score, result.score);
+        synonymRank = Math.max(synonymRank, result.synonymRank ?? 0);
+      }
+      return match ? matchScore(score, synonymRank) : {match, score};
     }
-    let score = 0;
+    let score = 0; let synonymRank = 0;
     const words = () => fullWords ?? (record ? fieldWords(record, path, value) : tokens(stripHtml(value)));
-    for (const test of tests) { const r = test(value, words); if (!r.match) return {match: false, score: 0}; score += r.score; }
+    for (const test of testsFor(record)) {
+      const result = test(value, words);
+      if (!result.match) return {match: false, score: 0};
+      score += result.score;
+      synonymRank = Math.max(synonymRank, result.synonymRank ?? 0);
+    }
     if (value != null) for (const extra of extraScores) score += extra(value);
-    return {match: true, score: score * (filter.boost ?? 1)};
+    return matchScore(score * (filter.boost ?? 1), synonymRank);
   };
   return evaluate;
 }
 
-export function compileWhere(where, path = '') {
+export function compileWhere(where, path = '', synonymsFor) {
   if (where == null) return () => ({match: true, score: 0});
   const children = Object.entries(where).filter(([, clause]) => meaningful(clause)).map(([key, clause]) => {
     if (['_and', '_or', '_not'].includes(key)) {
-      const predicates = list(clause).filter(meaningful).map(v => compileWhere(v, path));
+      const predicates = list(clause).filter(meaningful).map(v => compileWhere(v, path, synonymsFor));
       return (value, record) => {
         const results = predicates.map(predicate => predicate(value, record));
-        return {match: key === '_and' ? results.every(r => r.match) : key === '_or' ? results.some(r => r.match) : results.every(r => !r.match),
-          score: key === '_not' ? 0 : results.filter(r => r.match).reduce((sum, r) => sum + r.score, 0)};
+        if (key === '_not') return {match: results.every(r => !r.match), score: 0};
+        const matches = results.filter(r => r.match);
+        const match = key === '_and' ? matches.length === results.length : matches.length > 0;
+        const score = matches.reduce((sum, r) => sum + r.score, 0);
+        const synonymRank = matches.reduce((max, r) => Math.max(max, r.synonymRank ?? 0), 0);
+        return synonymRank ? {match, score, synonymRank} : {match, score};
       };
     }
     if (key === '_fulltext') {
-      const predicate = compileFilter(clause);
+      const predicate = compileFilter(clause, synonymsFor);
       const tokenOnly = Object.entries(clause).every(([op, value]) => value == null || ['match', 'phrase', 'wildcard', 'fuzzy', 'boost', 'synonyms'].includes(op));
       return (_, record) => {
-        let match = false; let score = 0;
+        let match = false; let score = 0; let synonymRank = 0;
         const wordsByText = cachedFulltextTokens(record);
         const texts = tokenOnly ? null : fulltextValues(record);
-        for (let i = 0; i < wordsByText.length; i++) { const r = predicate(texts ? texts[i] : '', record, '_fulltext', wordsByText[i]); if (r.match) { match = true; score += r.score; } }
-        return {match, score};
+        for (let i = 0; i < wordsByText.length; i++) {
+          const result = predicate(texts ? texts[i] : '', record, '_fulltext', wordsByText[i]);
+          if (!result.match) continue;
+          match = true;
+          score += result.score;
+          synonymRank = Math.max(synonymRank, result.synonymRank ?? 0);
+        }
+        return match ? matchScore(score, synonymRank) : {match, score};
       };
     }
     const next = path ? `${path}.${key}` : key;
     const leaf = Object.keys(clause).some(k => leafOps.has(k));
-    const predicate = leaf ? compileFilter(clause) : compileWhere(clause, next);
+    const predicate = leaf ? compileFilter(clause, synonymsFor) : compileWhere(clause, next, synonymsFor);
     return (value, record) => skipped(record, next) ? {match: false, score: 0} : leaf ? predicate(value?.[key], record, next) : predicate(value?.[key], record);
   });
   const evaluate = (value, record) => {
     if (Array.isArray(value)) {
-      let match = false; let score = 0;
-      for (const v of value) { const r = evaluate(v, record); if (r.match) { match = true; score = Math.max(score, r.score); } }
-      return {match, score};
+      let match = false; let score = 0; let synonymRank = 0;
+      for (const v of value) {
+        const result = evaluate(v, record);
+        if (!result.match) continue;
+        match = true;
+        score = Math.max(score, result.score);
+        synonymRank = Math.max(synonymRank, result.synonymRank ?? 0);
+      }
+      return match ? matchScore(score, synonymRank) : {match, score};
     }
-    let score = 0;
-    for (const child of children) { const r = child(value, record); if (!r.match) return {match: false, score: 0}; score += r.score; }
-    return {match: true, score};
+    let score = 0; let synonymRank = 0;
+    for (const child of children) {
+      const result = child(value, record);
+      if (!result.match) return {match: false, score: 0};
+      score += result.score;
+      synonymRank = Math.max(synonymRank, result.synonymRank ?? 0);
+    }
+    return matchScore(score, synonymRank);
   };
   return evaluate;
 }
@@ -363,15 +521,45 @@ function applyFacetFilters(records, filters, excludingPath) {
 const rangeName = range => `${range.from ?? '*'}-${range.to ?? '*'}`;
 const inRange = (value, range) => value != null && Number.isFinite(numeric(value)) && numeric(value) >= (range.from ?? -Infinity) && numeric(value) < (range.to ?? Infinity);
 
+function pinnedTargets(collections, pinned, locales) {
+  const phrase = pinned?.phrase?.toLowerCase();
+  if (!phrase?.trim()) return undefined;
+  const targets = new Map();
+  // Pinned results uses active collection keys and whole, case-insensitive phrases.
+  for (const collection of collections ?? []) {
+    if (!collection.isActive || (pinned.collections && !pinned.collections.includes(collection.key))) continue;
+    for (const item of collection.items) {
+      const language = item.language == null ? null : searchLocale(item.language);
+      if (!item.isActive || item.phrases.toLowerCase() !== phrase ||
+          (language && locales.length && !locales.includes('all') && !locales.includes(language))) continue;
+      const target = targets.get(item.targetKey) ?? new Map();
+      target.set(language, Math.max(target.get(language) ?? -Infinity, item.priority));
+      targets.set(item.targetKey, target);
+    }
+  }
+  return targets.size ? targets : undefined;
+}
+
+// Pinned results caps promotion at five and orders eligible hits by priority.
+function promotedPins(records) {
+  return records.filter(entry => entry.priority != null).sort((a, b) => b.priority - a.priority).slice(0, 5);
+}
+
 /** Apply the complete root-query pipeline before returning page + aggregation context. */
 export function evaluateQuery(store, type, args, context) {
   const {slot = 'live'} = context;
-  const locales = args.locale ? list(args.locale).map(v => v.replaceAll('_', '-').toLowerCase()) : [];
+  const locales = args.locale ? list(args.locale).map(searchLocale) : [];
   const terms = queryTerms(args.where);
   let records = [];
-  const docs = store.slot(slot).docs;
-  const predicate = compileWhere(args.where);
-  for (const id of candidatesFor(docs, type, args, record => warnBadRecord(store, record, new Error('Invalid normalized record')))) {
+  const {docs, types} = store.slot(slot);
+  const {synonyms, sourceSynonyms, pinnedCollections} = store.state.metadata;
+  const synonymsFor = synonymLookup(synonyms, sourceSynonyms, types);
+  const predicate = compileWhere(args.where, '', synonymsFor);
+  const pins = pinnedTargets(pinnedCollections, args.pinned, locales);
+  // Pinned results merges promoted content with the organic matches.
+  const candidates = candidatesFor(docs, type, pins ? {...args, where: undefined} : args,
+    record => warnBadRecord(store, record, new Error('Invalid normalized record')), Boolean(synonymsFor));
+  for (const id of candidates) {
     const record = docs[id];
     try {
       if (!record?.normalized || !Array.isArray(record.searchable) || !Array.isArray(record.skipped)) throw new Error('Invalid normalized record');
@@ -384,24 +572,43 @@ export function evaluateQuery(store, type, args, context) {
       if ((!args.variation || args.variation.include === 'NONE') && variation) continue;
       if (args.variation?.include === 'SOME' && !(args.variation.value?.includes(variation) || (!variation && args.variation.includeOriginal))) continue;
       const result = predicate(doc, record);
-      if (!result.match || (args.orderBy?._minimumScore != null && result.score < args.orderBy._minimumScore)) continue;
-      const output = {...doc, _score: result.score};
+      // Synonyms ranks direct matches above synonym-only matches. Keep the
+      // relative scores of synonym-only hits in the range [0, 1).
+      let {score} = result;
+      if (result.synonymRank === SYNONYM_MATCH) score = Math.min(1 - Number.EPSILON, 1 - 1 / (1 + Math.max(0, score)));
+      if (result.synonymRank === DIRECT_MATCH) score = Math.max(1, score);
+      const organic = result.match && (args.orderBy?._minimumScore == null || score >= args.orderBy._minimumScore);
+      const target = pins?.get(isCms12Document(doc) ? doc.ContentLink?.GuidValue : meta.key);
+      const priority = target && Math.max(target.get(null) ?? -Infinity, target.get(searchLocale(meta.locale)) ?? -Infinity);
+      const pin = Number.isFinite(priority);
+      if (!organic && !pin) continue;
+      const output = {...doc, _score: score};
       Object.defineProperty(output, QUERY_INFO, {value: {record, terms}});
-      records.push({record, doc: output, score: result.score});
+      records.push({record, doc: output, score, ...(pins ? {organic, priority: pin ? priority : undefined} : {})});
     } catch (error) { warnBadRecord(store, record, error); }
   }
   const facetRecords = records;
   const facetFilters = args.facetFilters ?? [];
   records = applyFacetFilters(records, facetFilters);
+  if (pins) {
+    const promoted = promotedPins(records);
+    const ranks = new Map(promoted.map((entry, i) => [entry, promoted.length - i]));
+    const maxScore = records.reduce((max, entry) => entry.organic ? Math.max(max, entry.score) : max, 0);
+    records = records.filter(entry => entry.organic || ranks.has(entry));
+    for (const entry of promoted) entry.doc._score = maxScore + ranks.get(entry);
+    for (const entry of records) entry.pinRank = ranks.get(entry) ?? 0;
+  }
   // Only the schema may opt out: autocomplete observes record order even when
   // limit is zero. Facets use the original, unsorted facetRecords instead.
   if (!args.unorderedAggregations) {
     if (records === facetRecords) records = records.slice();
     const order = flattenOrder(args.orderBy);
-    if (!order.length) order.push(...(scoring(args.where) ? [['_ranking', 'RELEVANCE']] : [['_metadata.lastModified', 'DESC']]), ['_id', 'ASC']);
+    if (!order.length) order.push(...(scoring(args.where) || records.some(entry => entry.score > 0)
+      ? [['_ranking', 'RELEVANCE']] : [['_metadata.lastModified', 'DESC']]), ['_id', 'ASC']);
     const scalarValue = value => ['string', 'number', 'boolean'].includes(typeof value) ? value : undefined;
     for (const entry of records) entry.sortKeys = order.map(([path]) => path === '_ranking' || skipped(entry.record, path) ? undefined : scalarValue(valuesAt(entry.doc, path)[0]));
     records.sort((a, b) => {
+      if (a.pinRank !== b.pinRank) return b.pinRank - a.pinRank;
       for (let i = 0; i < order.length; i++) {
         const [path, direction] = order[i];
         if (path === '_ranking') {
@@ -429,7 +636,7 @@ export function evaluateQuery(store, type, args, context) {
   const limit = Math.max(0, Math.min(10000, args.limit ?? 20));
   const items = records.slice(offset, offset + limit).map(r => r.doc);
   const cursor = limit > 0 && offset + limit < total ? Buffer.from(JSON.stringify({offset: offset + limit})).toString('base64url') : '';
-  return {items, item: items[0] ?? null, total, cursor, records, facetRecords, facetFilters};
+  return {items, item: items[0] ?? null, total, cursor, records, facetRecords, facetFilters, hasPins: Boolean(pins)};
 }
 
 export function highlights(doc, highlight = {}) {
@@ -455,7 +662,12 @@ export function facets(result, path, args) {
     }
     return String(value);
   }
-  for (const {doc, record} of applyFacetFilters(result.facetRecords ?? result.records, result.facetFilters ?? [], path)) {
+  let records = applyFacetFilters(result.facetRecords ?? result.records, result.facetFilters ?? [], path);
+  if (result.hasPins) {
+    const promoted = new Set(promotedPins(records));
+    records = records.filter(entry => entry.organic || promoted.has(entry));
+  }
+  for (const {doc, record} of records) {
     if (skipped(record, path)) continue;
     const values = valuesAt(doc, path);
     const names = args.ranges?.length ? args.ranges.filter(range => values.some(v => inRange(v, range))).map(rangeName) : values.map(name);

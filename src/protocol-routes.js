@@ -3,6 +3,7 @@ import {parseJson} from './http-utils.js';
 import {extractText} from './extract.js';
 import {documentHasType} from './content-sources.js';
 import {documentsForUpdate, queueBulkChanges, queueWebhooks} from './webhook-sender.js';
+import {handleSearchResources} from './search-resources.js';
 const ownValue = (object, key) => Object.hasOwn(object, key) ? object[key] : undefined;
 const wireJob = ({ts, ogJobId, ...job}) => job;
 const wireJournal = ({ts, ...journal}) => journal;
@@ -36,6 +37,7 @@ function keyedTypes(types) {
 
 /** CMS push API, operating only on the already-routed tenant. */
 export async function handleProtocol({path, method, url, text, bytes, headers, store, rebuild, slot, source, send, diagnostic}) {
+  if (handleSearchResources({path, method, url, text, store, send})) return true;
   const cms12Types = path === '/contenttype' && method === 'POST';
   if (path === '/api/content/v3/types' || cms12Types) {
     if (method === 'GET') {
