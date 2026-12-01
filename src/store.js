@@ -76,6 +76,7 @@ export class Store {
               if (ended) throw new Error('Records after end marker');
               if (!header) {
                 if (entry.record !== 'header' || entry.version !== 1) throw new Error('Invalid NDJSON header');
+                this.cmsSynced = entry.cmsSynced === true;
                 header = true; continue;
               }
               if (entry.record === 'end') { ended = true; continue; }
@@ -132,7 +133,8 @@ export class Store {
     if (!this.state.slots.new && create) this.state.slots.new = emptySlot();
     return this.state.slots.new ?? emptySlot();
   }
-  changed() {
+  changed({pull = false} = {}) {
+    if (!pull && this.state.metadata.pull) this.state.metadata.pull.localGeneration = (this.state.metadata.pull.localGeneration ?? 0) + 1;
     this.revision++;
     if (this.dataDir === ':memory:') return;
     this.dirtySince ??= Date.now();
@@ -176,7 +178,7 @@ export class Store {
     };
     const write = entry => writeLine(JSON.stringify(entry) + '\n');
     try {
-      await write({record: 'header', version: 1});
+      await write({record: 'header', version: 1, ...(this.cmsSynced ? {cmsSynced: true} : {})});
       for (const [slot, data] of [['live', state], ['new', state.slots.new], ['old', state.slots.old]]) {
         if (!data) continue;
         if (slot !== 'live') await write({record: 'slot', slot, typesUpdated: data.typesUpdated, typesMethod: data.typesMethod});
@@ -342,6 +344,7 @@ export class Store {
     this.changed(); return 'Done';
   }
   reset() {
+    this.cmsSynced = false;
     this.state.types = {}; this.state.docs = {}; this.state.tombstones = {}; this.state.journals = {}; this.state.jobs = {}; this.state.slots = {};
     this.state.metadata = {}; this.state.webhooks = [];
     this.changed();

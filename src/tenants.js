@@ -138,6 +138,7 @@ export class TenantRegistry {
     const checkTargets = () => { for (const move of moves) if (existsSync(move.to)) throw new Error(`Cannot rename tenant: target folder already exists: ${resolve(move.to)}`); };
     checkTargets();
     const evicted = [...this.runtimes].filter(([id]) => !active.has(id));
+    if (evicted.some(([, runtime]) => runtime.pullOperation || runtime.pullLease?.until > Date.now())) throw new Error('Cancel or finish the running pull before removing or renaming its tenant.');
     for (const [, runtime] of evicted) runtime.busy = true;
     const moved = [];
     try {

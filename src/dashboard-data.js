@@ -75,6 +75,6 @@ export function clearTenant(runtime, what) {
   }
   if (all || what.includes('jobs')) { removed.jobs = Object.keys(state.jobs).length; removed.journals = Object.keys(state.journals).length; state.jobs = {}; state.journals = {}; }
   if (all || what.includes('requests')) Object.assign(removed, runtime.log.clear());
-  if (all) { removed.webhooks = state.webhooks.length; removed.newSlots = state.slots.new ? 1 : 0; state.webhooks = []; state.slots = {}; state.metadata = {}; }
+  if (all) { const pull = state.metadata.pull; removed.webhooks = state.webhooks.length; removed.newSlots = state.slots.new ? 1 : 0; state.webhooks = []; state.slots = {}; state.metadata = pull ? {pull} : {}; }
   runtime.store.changed(); runtime.rebuild(); return removed;
 }

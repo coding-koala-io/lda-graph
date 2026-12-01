@@ -26,6 +26,9 @@ This software imitates, on your own computer, the network responses of certain c
 Your use of Optimizely software is governed by your own agreement with Optimizely (for example the Software Service General Terms & Conditions, an End User License Agreement, a Development License or a partner agreement). Before using this software you must check that it is consistent with that agreement, including any terms about development use, redirection, competing products and reverse engineering. If you work for or with a client, their agreement may also apply. We cannot give you permission on Optimizely's behalf, and nothing here is legal advice.
 
 ## Your data
+
+**Pulling from a real service.** You are responsible for having permission from the site owner to copy its content to your computer, and for following your Optimizely subscription terms. The pull only reads; it doesn't change anything on the real service.
+
 This software stores, on your machine, copies of whatever your site sends it (content, content types, request logs). Use test or sample content. Do not load production databases or personal information unless you are entitled to and have secured your machine. You are responsible for the data you process.
 
 ## No warranty

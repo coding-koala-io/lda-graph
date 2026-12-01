@@ -110,6 +110,76 @@ Optional: run it as a Windows service so it starts with your machine (see [Run a
 - **Port 8082 is already in use.** Start on another port with the `PORT` environment variable (for example `$env:PORT = '8090'; npm start`) and update `GatewayAddress`.
 - **After `git pull`.** Run `npm install`, then restart the server. With the Windows service: stop the service first, then pull and install, then start it again.
 
+## Copy from your Graph into Local Graph
+
+Pull is optional and **off by default**. With no remote configured, the CLI and tenant dashboard say `no remote set`; no remote request is made. A pull copies query-visible content into a separate local tenant. Your site keeps querying Local Graph, including while a pull runs and when the remote is unreachable. There is no proxy, background refresh or scheduled pull. Development use only, not a replacement for Optimizely Graph.
+
+Pulled data may include personal information. Keep it on an encrypted computer and delete it when the work ends.
+
+### First published-content pull (Windows)
+
+1. Start Local Graph (`npm start`) with `HOST=127.0.0.1` and no `PUBLIC_HOSTNAMES`. In the dashboard, create a **separate tenant**, for example `my-site-pull`. Keep CMS Full Synchronization and its normal local keys on `my-site`. Never point the CMS synchronization job at the pulled tenant. A tenant that already has CMS-synced content is refused, with the separate tenant name to use.
+2. Open **Windows Credential Manager → Windows Credentials → Add a generic credential**. Set Internet/network address to `LDA/Graph/my-site-pull/published`, username to your own developer account label, and password to **your own Graph single key**. Enter it in that Windows dialog; never put the value in a command, config file, tenant keys, environment file or ticket. Remote keys are unrelated to the local tenant keys shown in the dashboard.
+3. Configure the remote origin and selected languages, then run the pull as your interactive Windows user:
+
+   ```powershell
+   npm run pull -- configure --tenant my-site-pull --remote https://your-graph-host.example --client "Example client" --languages en
+   npm run pull -- pull --tenant my-site-pull
+   ```
+
+   Replace the example origin with your own Graph origin (no path, query string or credentials). Language names are the schema's locale enum names, such as `en`, `sv` or `en_US`; omit `--languages` for `ALL`. On the first pull for each configured source, the CLI displays this notice, substituting the client and service, then asks for **“I’m allowed”** confirmation:
+
+   > This copies [client]'s content from [service] to this computer. Only continue if your contract with the site owner allows you to keep a copy of its content on your computer. Delete it when the work ends.
+
+4. Point your site's queries at `http://127.0.0.1:8082/content/v2`, using the **pulled tenant's local single key**. Leave the CMS sync connection on its original local tenant. The dashboard's Pull section shows source, time, count, unresolved external links, limitations and history.
+
+Use `--local http://127.0.0.1:<port>` on every CLI command when the server uses another port. The pull is a CLI operation; the dashboard shows its status and report. It never accepts or reveals remote credentials.
+
+### Optional drafts
+
+Published mode uses the provider's **read-only single key** and calls only the GraphQL endpoint. It copies published, unexpired, undeleted content readable by Everyone. Single keys cannot fetch REST content definitions: the published local model is reconstructed from introspection. Index/search configuration and fields unavailable to that key cannot be recovered; the report states this limit. This is not a complete CMS export or a promise of arbitrary query parity.
+
+For indexed drafts and restricted content, add your own Generic Credential named `LDA/Graph/my-site-pull/drafts`: username = your **AppKey**, password = your **Secret**. Then explicitly opt in:
+
+```powershell
+npm run pull -- configure --tenant my-site-pull --remote https://your-graph-host.example --client "Example client" --languages en --mode drafts --source default
+npm run pull -- pull --tenant my-site-pull
+```
+
+These credentials can write to Optimizely Graph. Remote read-only behavior is enforced by the pull code’s fixed request allowlist.
+
+Drafts are available only when indexed by your CMS. `--source` selects the REST content-definition source; it does not filter GraphQL documents by source. Use the Graph environment and own credentials for the site you are authorised to copy. No preview tokens or other users' accounts are supported.
+
+### Failure, resume, local edits and deletion
+
+Every remote request defaults to a **10-second timeout**, including response-body reading, with at most **one request per second**, one pull per tenant, and at most two HTTP 429 retries. `Retry-After` seconds and dates are honoured. A wait over 60 seconds stops the pull so you can resume later, without retrying early. Redirects are refused. The only remote calls are query-only `POST /content/v2` (introspection and generated content queries) and, **only in draft mode**, `GET /api/content/v3/types?id=<source>`. The final transport boundary parses the GraphQL AST and refuses mutations, subscriptions, multiple operations and every other method/address/body kind.
+
+The existing data folder contains the active atomic store and a sensitive `pull-stage.json` checkpoint. A failed or partial pull keeps the last good content and schema. To continue:
+
+```powershell
+npm run pull -- pull --tenant my-site-pull --resume
+```
+
+An expired cursor restarts staging once from the beginning, preserving the served copy; a changed remote schema also restarts staging. A changed local copy requires starting again. Starting without `--resume` discards the old checkpoint. Abruptly terminated CLI processes leave a five-minute lease; resume after it expires. No remote credentials are in checkpoints, logs, request bodies or local IPC.
+
+Any local write since the last pull (including an edit, clear, slot operation or local upload) stops the next pull and asks **“replace local” or “cancel”**. An existing populated tenant also requires confirmation on its first pull. Cancel keeps local data and makes no remote request. A write made during a pull prevents promotion, even if replacement was previously approved. There is no merge. For deliberate noninteractive use, `--allowed` confirms the displayed first-pull notice; `--replace-local` explicitly chooses replacement. Without these choices, noninteractive runs cancel.
+
+One command deletes this tenant's pulled content, types, previous slots, staging data, reports and tenant request logs, including local experiments on the copy:
+
+```powershell
+npm run pull -- delete --tenant my-site-pull
+```
+
+The tenant and remote configuration remain; the dashboard shows `no remote content`. Credential Manager entries are developer-owned and remain in Windows until you remove them there.
+
+Graph pulls copy content and models, **not asset files**. Local Graph holds no remote file to rewrite these addresses to. External URLs in content fields, JSON and HTML are listed by field path in the report, without signed query strings. Those unresolved links still need their remote service; inspect them before expecting offline images or navigation. Content with no unresolved links is served entirely locally, with zero subsequent remote Graph calls. Local Graph never fetches these URLs while serving a query.
+
+The Windows service keeps serving local data. Run the CLI as **your own Windows user**: it reads that user's Credential Manager and passes only staged content/progress through token-protected local HTTP. The service account does not need your remote key and cannot read your vault. Keep its data folder's existing ACLs; do not broaden access for the pull. No telemetry is added and no keys or copied data are sent to Coding Koala. Pull is refused on other bindings or with public hostnames.
+
+### Synthetic verification
+
+Run `node --test test/pull-mode.test.js`. The tests use an invented schema, content and credentials against an ephemeral **127.0.0.1 fake remote**, with an outbound guard. They cover all twelve proven-when cases, published/draft visibility, language and reference query parity, exact legal notice, credential/file/log scanning, mutation/write rejection, timeout/refusal/rate behaviour, checkpoint resume and cursor expiry, tenant isolation and deletion. The serving-during-pull test requires query **p95 below 250 ms** for its synthetic fixture. No real Optimizely account, credentials, captured traffic or Foundation deployment is used; this does not establish general real-service fidelity or production performance.
+
 ## Configuration
 
 | Variable | Default | Behavior |

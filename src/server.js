@@ -17,6 +17,7 @@ import {readBody} from './http-utils.js';
 import {protectAdminPage} from './page-security.js';
 import {truncate, redactUrl, extractRequestBody} from './request-log.js';
 import {processMemory} from './process-memory.js';
+import {pullAction, pullStatus} from './pull-local.js';
 export {authenticate};
 
 /** Read environment settings; explicit createServer options override these. */
@@ -37,15 +38,20 @@ export function createServer(options = {}) {
   const registry = new TenantRegistry(config, logger); const token = randomBytes(32).toString('hex');
   const server = http.createServer(async (request, response) => {
     const started = performance.now(); let reqBody = null; let resBody = null; let runtime = null;
+    let logGeneration;
+    function useRuntime(selected) { runtime = selected; logGeneration = selected?.log.generation; }
     const diagnostic = {};
     // /app/graphiql is framed by the CMS (Settings > GraphiQL) from another origin, so it stays embeddable.
     let embeddable = false;
     response.on('finish', () => {
+      // Clearing client data also invalidates logging callbacks from requests already in flight.
+      if (runtime && !diagnostic.suppressTenantLog && runtime.log.generation !== logGeneration) return;
       const headers = {...request.headers}; if (headers.authorization) headers.authorization = headers.authorization.split(/\s+/)[0];
+      delete headers['x-lda-pull-token'];
       const byteLength = body => Buffer.byteLength(typeof body === 'string' ? body : JSON.stringify(body) ?? '');
       const safeUrl = redactUrl(request.url);
       const entry = {ts: new Date((config.now ?? Date.now)()).toISOString(), method: request.method, url: safeUrl, status: response.statusCode, ms: Math.round(performance.now() - started), headers,
-        reqBody: config.logBodies ? truncate(reqBody) : null, resBody: config.logBodies ? truncate(resBody) : null,
+        reqBody: config.logBodies && !diagnostic.pull ? truncate(reqBody) : null, resBody: config.logBodies && !diagnostic.pull ? truncate(resBody) : null,
         reqTruncated: config.logBodies && byteLength(reqBody) > 65536, resTruncated: config.logBodies && byteLength(resBody) > 65536,
         ...Object.fromEntries(['root', 'queryName', 'ops', 'journal'].filter(key => diagnostic[key] != null).map(key => [key, diagnostic[key]]))};
       const log = runtime && !diagnostic.suppressTenantLog ? runtime.log : registry.unrouted;
@@ -100,7 +106,7 @@ export function createServer(options = {}) {
       const adminRoute = path === '/about' || path.startsWith('/about/') || path === '/' || path === '/tenants' || path.startsWith('/tenants/') || path.startsWith('/__debug/') || path === '/graphiql' || path === '/explorer' || htmlRequest;
       // Health never causes a store to load. Legacy logging remains accessible to old embedders.
       if (method === 'GET' && path === '/health') {
-        if (registry.legacy) runtime = registry.get('default', false);
+        if (registry.legacy) useRuntime(registry.get('default', false));
         return send(200, {status: 'ok', product: product.key, version: product.version, dataVersion: product.dataVersion, ...(!loopback(config.host) && !validAdmin ? {} : {tenants: registry.health(), memory: processMemory(), recycle: server.recycle.health()})});
       }
       if (adminRoute && !loopback(config.host)) {
@@ -118,8 +124,9 @@ export function createServer(options = {}) {
         path = `/tenants/${registry.entries[0].id}/` + path.slice('/__debug/'.length);
       }
       const tenantRoute = /^\/tenants\/([^/]+)(?:\/|$)/.exec(path);
+      diagnostic.pull = /\/pull(?:\/|$)/.test(path);
       if (tenantRoute) {
-        runtime = registry.get(decodeURIComponent(tenantRoute[1]));
+        useRuntime(registry.get(decodeURIComponent(tenantRoute[1])));
         if (!runtime) return send(404, {message: 'Tenant not found'});
         if (runtime.busy) return send(503, {message: 'Tenant storage maintenance in progress'});
       }
@@ -131,7 +138,7 @@ export function createServer(options = {}) {
         const key = url.searchParams.get('auth');
         const tenant = key && registry.entries.find(entry => constantEqual(entry.singleKey, key));
         if (!tenant) return send(404, page('Unknown Graph key', '<p>Unknown Graph key</p>', '', {embedded}), 'text/html; charset=utf-8');
-        runtime = registry.get(tenant.id, false);
+        useRuntime(registry.get(tenant.id, false));
         return send(200, graphiqlHtml(tenant.singleKey, url.searchParams.get('query') ?? undefined, url.searchParams.get('slot') === 'new', {embedded}), 'text/html; charset=utf-8');
       }
       if (method === 'GET' && (path === '/graphiql' || htmlRequest)) {
@@ -141,7 +148,7 @@ export function createServer(options = {}) {
         if (!id && registry.entries.length !== 1) return send(200, pickerHtml(registry, {embedded}), 'text/html; charset=utf-8');
         id ??= registry.entries[0].id; const tenant = registry.find(id);
         if (!tenant) return send(404, {message: 'Tenant not found'});
-        runtime = registry.get(id, false);
+        useRuntime(registry.get(id, false));
         return send(200, graphiqlHtml(tenant.singleKey, url.searchParams.get('query') ?? undefined, url.searchParams.get('slot') === 'new', {embedded}), 'text/html; charset=utf-8');
       }
       if (method === 'GET' && path === '/explorer') {
@@ -149,7 +156,7 @@ export function createServer(options = {}) {
         if (!id && registry.entries.length === 1) return redirect('/explorer?tenant=' + encodeURIComponent(registry.entries[0].id));
         if (!id) return send(200, explorerPickerHtml(registry), 'text/html; charset=utf-8');
         if (!registry.find(id)) return send(404, {message: 'Tenant not found'});
-        runtime = registry.get(id);
+        useRuntime(registry.get(id));
         if (runtime.busy) return send(503, {message: 'Tenant storage maintenance in progress'});
         const result = await explorerHtml(runtime, url.searchParams);
         return send(result.status, result.html, 'text/html; charset=utf-8');
@@ -158,9 +165,9 @@ export function createServer(options = {}) {
       if (!adminRoute) {
         const routed = registry.route(request.headers, url, queryRoute);
         if (!routed) return send(401, {message: registry.legacy ? 'Invalid credentials' : 'Unknown or missing credentials'});
-        runtime = routed.runtime; identity = routed.identity;
+        useRuntime(routed.runtime); identity = routed.identity;
         if (runtime.busy) return send(503, {message: 'Tenant storage maintenance in progress'});
-      } else if (!runtime && registry.legacy) runtime = registry.get('default', false);
+      } else if (!runtime && registry.legacy) useRuntime(registry.get('default', false));
       const auth = typeof identity === 'object' && identity ? identity.kind : identity;
       const pushRoute = /^\/(api|_stream|_doc|journal|account|extract|clientlog|contenttype)(\/|$)/.test(path);
       if (pushRoute && auth !== 'basic') return send(401, {message: 'Invalid credentials'});
@@ -176,6 +183,19 @@ export function createServer(options = {}) {
       }
       if (runtime?.busy || (runtime && !registry.find(runtime.tenant.id))) return send(503, {message: 'Tenant storage maintenance in progress'});
       if (adminRoute) {
+        if (runtime && path.startsWith(`/tenants/${runtime.tenant.id}/pull/`)) {
+          if (config.host !== '127.0.0.1' || request.socket.localAddress !== '127.0.0.1' || config.publicHostnames) return send(403, {message: 'Pull requires HOST=127.0.0.1 with no public hostnames.'});
+          const action = path.split('/').at(-1);
+          if (method === 'GET' && action === 'status') return send(200, {...await pullStatus(runtime), token});
+          if (method !== 'POST' || !constantEqual(request.headers['x-lda-pull-token'] ?? '', token)) return send(403, {message: 'A local pull token is required.'});
+          let values;
+          try { values = JSON.parse(text); } catch { return send(400, {message: 'Invalid pull JSON.'}); }
+          try {
+            const result = await pullAction(runtime, action, values, {host: config.host});
+            if (action === 'delete') diagnostic.suppressTenantLog = true;
+            return send(200, result);
+          } catch (error) { return send(error.status ?? 400, {message: error.message}); }
+        }
         if (await handleDashboard({path, method, url, text, headers: request.headers, registry, token, send, redirect, host: request.headers.host, diagnostic, runtime, legacyReset})) return;
       }
       if (queryRoute && ['POST', 'GET'].includes(method)) {

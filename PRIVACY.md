@@ -19,6 +19,8 @@ LDA Local Graph ("the tool") is a development-only local stand-in compatible wit
 
 Other runtime traffic is between your CMS site, browser and local Graph server. Keep it bound to loopback (127.0.0.1).
 
+**Pull (off by default).** If you set up a remote and run a pull, the tool connects from your computer to the Optimizely service you name, using your own credentials, and makes read-only requests to copy that content to this computer. Nothing is sent to Coding Koalas Pty Ltd. Your credentials are not stored in the tool's files or logs. Pulled content stays in the tool's data folder until you delete it.
+
 ## What is stored
 
 The Windows service defaults to `C:\ProgramData\Coding Koala\Local Developer Accelerator\Graph`. Source runs default to `./tenants.json`, `./data` and `./logs`, or configured `TENANTS_FILE`, `DATA_DIR` and `LOG_DIR` paths.
@@ -37,6 +39,7 @@ If CMS content contains personal data, you (or your employer or client) remain r
 ## Deleting data
 
 - One tenant: use Delete tenant in its dashboard and choose to remove its data and logs.
+- Pulled client content: `npm run pull -- delete --tenant <tenant-id>` removes the dedicated tenant's pulled content, staging, reports and tenant logs in one action. Its remote configuration and developer-owned Windows Credential Manager entry remain.
 - Logs only: use Clear request log in the tenant dashboard.
 - Everything: stop the server or service, then delete its configured tenant file, data and logs. The Windows service's `uninstall -RemoveData` option removes its runtime folder; uninstall without that option retains data.
 
