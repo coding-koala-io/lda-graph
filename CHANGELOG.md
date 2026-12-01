@@ -8,6 +8,11 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ### Added
 - Optional, Windows-user pull command to copy published Graph content with a single key, or indexed drafts with the developer's own AppKey and Secret. Includes read-only request enforcement, atomic staging/resume, local-edit protection, provenance, deletion and synthetic offline tests.
+- Registered webhooks receive matching document and bulk content events, including publishes, unpublishes, deletions and data purges. Webhook filters support exact equality (`eq`) and membership in a list (`in`). A condition with any other operator fails to match. Delivery runs asynchronously with bounded retries.
+- Local Graph search applies configured synonym slots and promotes pinned content for its configured phrase.
+- Synonym files are scoped by tenant, source, language and slot. Uploads enforce the entry count and UTF-8 entry size limits, and relevance ranks direct matches above synonym-only matches across fields.
+- Search management accepts HMAC, and pinned management also accepts signed local Bearer tokens. Collection and item lists support sorting. Collection lists accept one-based `page` values with 20 collections per page, and item lists support `offset` and `limit`.
+- Facet filters determine which pins are eligible before the five-result cutoff. Indexed equality stays available when a query selects synonym slots with no files configured.
 
 ### Fixed
 - Smooth rebuild slot swaps and reverts keep current documents, schemas and deletions from non-default sources (such as Local Assets `cmp`), and the README recommends `127.0.0.1` instead of `localhost` on Windows.

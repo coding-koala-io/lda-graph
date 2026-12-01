@@ -21,14 +21,16 @@ Other runtime traffic is between your CMS site, browser and local Graph server. 
 
 **Pull (off by default).** If you set up a remote and run a pull, the tool connects from your computer to the Optimizely service you name, using your own credentials, and makes read-only requests to copy that content to this computer. Nothing is sent to Coding Koalas Pty Ltd. Your credentials are not stored in the tool's files or logs. Pulled content stays in the tool's data folder until you delete it.
 
+**Webhooks (off by default).** If a client registers a webhook (`POST /api/webhooks`), the server sends JSON event notifications (containing event metadata and `docId` or `journalId`, plus any headers configured in the registration) to the URL in that registration when matching content changes.
+
 ## What is stored
 
 The Windows service defaults to `C:\ProgramData\Coding Koala\Local Developer Accelerator\Graph`. Source runs default to `./tenants.json`, `./data` and `./logs`, or configured `TENANTS_FILE`, `DATA_DIR` and `LOG_DIR` paths.
 
 - CMS content and content types, **including drafts and unpublished content**, plus personal data that content contains.
 - Tenant keys and secrets in `tenants.json`.
-- Synchronization jobs, journals, webhooks and content-source metadata.
-- Request logs that can contain request and response bodies. Authorization credentials and URL `auth` values are redacted; content in bodies is not. Set `LOG_BODIES=false` to omit bodies.
+- Synchronization jobs, journals, webhooks, search synonyms, pinned results and content-source metadata.
+- Request logs that can contain request and response bodies. Authorization credentials and URL `auth` values are redacted, and webhook registration bodies are omitted; content in other bodies is not redacted. Set `LOG_BODIES=false` to omit bodies.
 
 The service installer restricts runtime data to administrators, SYSTEM and the service account. Source runs inherit your folder permissions. Do not copy data to shared drives, tickets or source control.
 

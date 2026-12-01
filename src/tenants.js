@@ -5,7 +5,7 @@ import {product} from './product.js';
 import {Store} from './store.js';
 import {buildSchema} from './schema.js';
 import {mergeSourceModels} from './content-sources.js';
-import {verifyPreviewToken} from './auth.js';
+import {hmacCredentials, hmacTimestampValid, verifyHmac, verifyPreviewToken} from './auth.js';
 import {RequestLog} from './request-log.js';
 
 export const loopback = host => /^(localhost|\[?::1\]?|127(?:\.\d{1,3}){3}|::ffff:127(?:\.\d{1,3}){3})$/i.test(host);
@@ -62,7 +62,7 @@ export function authenticate(headers, url, config, graphql = false) {
 export class TenantRegistry {
   constructor(config, logger) {
     this.config = config; this.logger = logger; this.file = resolve(config.tenantsFile);
-    this.runtimes = new Map(); this.writeQueue = Promise.resolve();
+    this.runtimes = new Map(); this.writeQueue = Promise.resolve(); this.hmacNonces = new Map();
     this.loadedText = existsSync(this.file) ? readFileSync(this.file, 'utf8') : null;
     this.legacy = !existsSync(this.file);
     if (this.legacy) {
@@ -143,7 +143,7 @@ export class TenantRegistry {
     const moved = [];
     try {
       for (const [, runtime] of evicted) if (runtime.store) {
-        runtime.store.dispose();
+        runtime.store.dispose({abort: false});
         await runtime.store.flush({onlyIfChanged: true});
       }
       checkTargets();
@@ -202,6 +202,21 @@ export class TenantRegistry {
       this.logger.log(`[${id}] loaded store in ${(performance.now() - started).toFixed(0)} ms`);
     }
     return runtime;
+  }
+  canAcceptHmac(authorization) {
+    const credentials = hmacCredentials(authorization);
+    if (!credentials) return false;
+    const now = (this.config.now ?? Date.now)();
+    return hmacTimestampValid(credentials.timestamp, now) != null &&
+      this.entries.some(entry => entry.appKey === credentials.appKey && Boolean(entry.secret));
+  }
+  routeHmac(authorization, method, target, bytes) {
+    const credentials = hmacCredentials(authorization);
+    if (!credentials) return null;
+    const tenant = this.entries.find(entry => entry.appKey === credentials.appKey);
+    const now = (this.config.now ?? Date.now)();
+    if (!tenant || !verifyHmac(credentials, tenant.secret, method, target, bytes, {now, seenNonces: this.hmacNonces})) return null;
+    return {runtime: this.get(tenant.id), identity: 'hmac'};
   }
   route(headers, url, graphql = false) {
     if (this.legacy) {

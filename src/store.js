@@ -47,6 +47,8 @@ function restoreSlot(value) {
 
 /** Single-process store with atomic, coalesced asynchronous persistence. */
 export class Store {
+  #disposal = new AbortController();
+
   constructor({dataDir = './data', logger = console, tenant = 'default', previousSlotHours = process.env.PREVIOUS_SLOT_HOURS ?? 24, now = Date.now, createJournalId = randomUUID} = {}) {
     this.now = now; this.createJournalId = createJournalId;
     this.dataDir = dataDir;
@@ -136,7 +138,11 @@ export class Store {
   previousSlotExpires() {
     return this.state.slots.old && this.previousSlotHours ? new Date(Date.parse(this.state.metadata.oldSlotSince) + this.previousSlotHours * 3600000).toISOString() : null;
   }
-  dispose() { clearInterval(this.expiryTimer); clearTimeout(this.timer); this.timer = null; }
+  get disposalSignal() { return this.#disposal.signal; }
+  dispose({abort = true} = {}) {
+    if (abort) this.#disposal.abort();
+    clearInterval(this.expiryTimer); clearTimeout(this.timer); this.timer = null;
+  }
   slot(name = 'live', create = false) {
     if (name !== 'new') return this.state;
     if (!this.state.slots.new && create) this.state.slots.new = emptySlot();
@@ -160,7 +166,7 @@ export class Store {
       if (owner != null) assign(target.owners, id, owner);
     }
   }
-  resetSource(source, {slot = 'live', reset = false} = {}) {
+  resetSource(source, {slot = 'live', reset = false, onChange} = {}) {
     // Pending resets are isolated; live external resets also clear stale copies.
     const targets = slot === 'new' || source === 'default' ? [this.slot(slot, true)] : [this.state, ...Object.values(this.state.slots)];
     for (const target of targets) {
@@ -173,8 +179,10 @@ export class Store {
         for (const id of new Set([...Object.keys(target.owners), ...Object.keys(target.docs), ...Object.keys(target.tombstones)])) {
           const owner = ownerOf(target, id, models);
           if (owner === source || (source === 'default' && !hasExternal && owner == null)) {
-            updateIndex(target.docs, id, target.docs[id], null);
+            const old = own(target.docs, id) ? target.docs[id] : null;
+            updateIndex(target.docs, id, old, null);
             delete target.docs[id]; delete target.tombstones[id]; delete target.owners[id];
+            if (old && target === this.state) onChange?.(undefined, old.normalized, 'live');
           }
         }
       }
@@ -215,8 +223,15 @@ export class Store {
     this.dirtySince = null;
     // Copy synchronously before the first await. Records are replaced, never edited.
     const copySlot = slot => slot && ({...slot, types: structuredClone(slot.types), docs: {...slot.docs}, tombstones: {...slot.tombstones}, owners: {...slot.owners}});
+    const copyMetadata = () => {
+      const {synonyms, sourceSynonyms, ...rest} = this.state.metadata;
+      const cloned = structuredClone(rest);
+      if (synonyms !== undefined) cloned.synonyms = {...synonyms};
+      if (sourceSynonyms !== undefined) cloned.sourceSynonyms = Object.fromEntries(Object.entries(sourceSynonyms).map(([k, v]) => [k, {...v}]));
+      return cloned;
+    };
     const state = {...copySlot(this.state), slots: {new: copySlot(this.state.slots.new), old: copySlot(this.state.slots.old)},
-      journals: {...this.state.journals}, jobs: {...this.state.jobs}, webhooks: [...this.state.webhooks], metadata: structuredClone(this.state.metadata)};
+      journals: {...this.state.journals}, jobs: {...this.state.jobs}, webhooks: [...this.state.webhooks], metadata: copyMetadata()};
     await fs.mkdir(this.dataDir, {recursive: true});
     const target = join(this.dataDir, 'store.ndjson');
     const handle = await fs.open(`${target}.tmp`, 'w');
@@ -282,11 +297,15 @@ export class Store {
       try { unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') this.logger.error(`Transition cleanup failed: ${error.message}`); }
     }
   }
-  async mutateDurably(name) {
-    if (this.dataDir === ':memory:') return this.mutate(name);
-    // A queued save must never overwrite a later committed transition.
-    await this.flush({onlyIfChanged: true});
-    return this.mutate(name, {durable: true});
+  async mutateDurably(name, onTransition) {
+    if (this.dataDir !== ':memory:') {
+      // A queued save must never overwrite a later committed transition.
+      await this.flush({onlyIfChanged: true});
+    }
+    const previous = this.state.docs;
+    const result = this.mutate(name, {durable: this.dataDir !== ':memory:'});
+    onTransition?.(previous);
+    return result;
   }
   setTypes(model, {slot = 'live', merge = false, source = 'default'} = {}) {
     const target = this.slot(slot, true);
@@ -298,7 +317,7 @@ export class Store {
     this.state.metadata[`${slot}TypesMethod`] = merge ? 'POST' : 'PUT';
     this.changed();
   }
-  upsert(id, raw, {slot = 'live', snapshotTime, locale} = {}) {
+  upsert(id, raw, {slot = 'live', snapshotTime, locale, onChange} = {}) {
     if (typeof id !== 'string' || !id || !raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Index requires _id and an object document');
     const target = this.slot(slot, true);
     const old = own(target.docs, id) ? target.docs[id] : null;
@@ -315,9 +334,10 @@ export class Store {
     updateIndex(target.docs, id, old, record);
     assign(target.docs, id, record);
     this.changed();
+    onChange?.(record.normalized, old?.normalized, slot);
     return {Status: old ? 200 : 201, _index: 'default', _id: id, Result: old ? 'updated' : 'created'};
   }
-  delete(id, {slot = 'live', hard = true, snapshotTime} = {}) {
+  delete(id, {slot = 'live', hard = true, snapshotTime, onChange} = {}) {
     if (typeof id !== 'string' || !id) throw new Error('Delete requires _id');
     const target = this.slot(slot, true);
     const exists = own(target.docs, id);
@@ -337,11 +357,12 @@ export class Store {
         delete target.docs[id];
         if (!own(target.tombstones, id)) delete target.owners[id];
       } else assign(target.docs, id, record);
+      if (hard || !old.normalized._deleted) onChange?.(undefined, old.normalized, slot);
     }
     this.changed();
     return {Status: 200, _index: 'default', _id: id, Result: exists ? 'deleted' : 'not_found'};
   }
-  stream(body, defaultSlot = 'live') {
+  stream(body, defaultSlot = 'live', onChange) {
     const started = performance.now();
     const lines = body.split('\n').filter(line => line.trim());
     const items = [];
@@ -365,14 +386,14 @@ export class Store {
         }
         const slot = action.version === 'new' ? 'new' : defaultSlot;
         let result;
-        if (op === 'index') result = this.upsert(action._id, source, {slot, snapshotTime: action._snapshotTime, locale: action.language_routing});
-        else if (op === 'delete') result = this.delete(action._id, {slot, hard: action._hardDeleted !== false, snapshotTime: action._snapshotTime});
+        if (op === 'index') result = this.upsert(action._id, source, {slot, snapshotTime: action._snapshotTime, locale: action.language_routing, onChange});
+        else if (op === 'delete') result = this.delete(action._id, {slot, hard: action._hardDeleted !== false, snapshotTime: action._snapshotTime, onChange});
         else {
           if (!source || !Array.isArray(source.paths) || !source.paths.length || source.paths.some(p => !Array.isArray(p) || p.length !== 2 || typeof p[0] !== 'string')) throw new Error('delete_by_paths requires nonempty [path,value] pairs');
           let count = 0; let noops = 0;
           for (const [id, record] of Object.entries(this.slot(slot).docs)) {
             if (source.paths.every(([path, value]) => valuesAt(record.normalized, path).some(v => String(v) === String(value)))) {
-              const deleted = this.delete(id, {slot, hard: action._hardDeleted !== false, snapshotTime: action._snapshotTime});
+              const deleted = this.delete(id, {slot, hard: action._hardDeleted !== false, snapshotTime: action._snapshotTime, onChange});
               if (deleted.Result === 'noop') noops++; else count++;
             }
           }
@@ -383,6 +404,9 @@ export class Store {
         items.push({index: {Status: 400, _index: 'default', _id: action?._id ?? '', Result: 'not_found', Error: {Type: 'parse_error', Reason: error.message}}});
       }
     }
+    return this.addStreamJournal(items, started);
+  }
+  addStreamJournal(items, started = performance.now()) {
     const id = this.createJournalId();
     this.state.journals[id] = compactJournal({ts: new Date(this.now()).toISOString(), took: Math.round(performance.now() - started), errors: items.some(i => i.index.Status === 400), status: 'done', items});
     this.trim('journals', 1000);

@@ -1,8 +1,10 @@
 import {existsSync, statSync} from 'node:fs';
 import {join} from 'node:path';
 import {documentHasType} from './content-sources.js';
+import {queueBulkChanges} from './webhook-sender.js';
 
-export const ownValue = (object, key) => Object.hasOwn(object, key) ? object[key] : undefined;
+import {ownValue} from './http-utils.js';
+export {ownValue};
 export function jobs(runtime, limit = 50) {
   const store = runtime.store;
   return Object.values(store.state.jobs).filter(job => job && typeof job === 'object').slice(-limit).reverse().map(job => {
@@ -52,9 +54,13 @@ export function documents(runtime, params, slot = 'live') {
 /** Counts describe the exact state removed, across all slots. */
 export function clearTenant(runtime, what) {
   if (!Array.isArray(what) || !what.length || what.some(value => !['content', 'types', 'jobs', 'requests', 'all'].includes(value))) throw new Error('what must be a non-empty array of content, types, jobs, requests or all');
-  const all = what.includes('all'); const removed = {}; const state = runtime.store.state;
+  const all = what.includes('all'); const removed = {}; const store = runtime.store; const state = store.state;
+  const changes = [];
   for (const slot of [state, state.slots.new, state.slots.old].filter(Boolean)) {
     if (all || what.includes('content')) {
+      if (!all && slot === state && state.webhooks.length) {
+        for (const {normalized} of Object.values(slot.docs)) changes.push([normalized]);
+      }
       removed.docs = (removed.docs ?? 0) + Object.keys(slot.docs).length;
       removed.tombstones = (removed.tombstones ?? 0) + Object.keys(slot.tombstones).length;
       slot.docs = {}; slot.tombstones = {}; slot.owners = {};
@@ -75,7 +81,10 @@ export function clearTenant(runtime, what) {
   }
   if (all || what.includes('jobs')) { removed.jobs = Object.keys(state.jobs).length; removed.journals = Object.keys(state.journals).length; state.jobs = {}; state.journals = {}; }
   if (all || what.includes('requests')) Object.assign(removed, runtime.log.clear());
-  if (all) { runtime.store.cmsSynced = false; const pull = state.metadata.pull; removed.webhooks = state.webhooks.length; removed.newSlots = state.slots.new ? 1 : 0; state.webhooks = []; state.slots = {}; state.metadata = pull ? {pull} : {}; }
+  if (all) { store.cmsSynced = false; const pull = state.metadata.pull; removed.webhooks = state.webhooks.length; removed.newSlots = state.slots.new ? 1 : 0; state.webhooks = []; state.slots = {}; state.metadata = pull ? {pull} : {}; }
   const contentEdited = all || what.includes('content') || what.includes('types');
-  runtime.store.changed({pull: !contentEdited}); runtime.rebuild(); return removed;
+  store.changed({pull: !contentEdited});
+  runtime.rebuild();
+  queueBulkChanges(store, changes);
+  return removed;
 }
