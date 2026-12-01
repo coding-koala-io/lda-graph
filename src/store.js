@@ -311,11 +311,9 @@ export class Store {
   }
   async mutateDurably(name, onTransition) {
     if (this.dataDir !== ':memory:') {
-      // Drain any save already in flight so it cannot overwrite the synchronous transition rename.
-      clearTimeout(this.timer);
-      this.timer = null;
-      this.pendingWrite = false;
-      if (this.writing) await this.writing;
+      // Persist prior writes first so a rejected transition never loses acknowledged writes,
+      // and drain any concurrent save so it cannot overwrite the synchronous transition rename.
+      do { await this.flush({onlyIfChanged: true}); } while (this.writing);
     }
     const previous = this.state.docs;
     const result = this.mutate(name, {durable: this.dataDir !== ':memory:'});
@@ -329,6 +327,12 @@ export class Store {
     const next = merge ? {...old, ...model, contentTypes: {...old.contentTypes, ...model.contentTypes}, propertyTypes: {...old.propertyTypes, ...model.propertyTypes}} : structuredClone(model);
     Object.defineProperty(target.types, source, {value: next, enumerable: true, writable: true, configurable: true});
     this.typesRevision = (this.typesRevision ?? 0) + 1;
+    if (source === 'default') {
+      const models = this.ownershipModels(target);
+      for (const [id, record] of Object.entries(target.docs)) {
+        if (inferOwner(record.normalized, models) === 'default') assign(target.owners, id, 'default');
+      }
+    }
     this.state.metadata[`${slot}TypesUpdated`] = new Date(this.now()).toISOString();
     this.state.metadata[`${slot}TypesMethod`] = merge ? 'POST' : 'PUT';
     this.changed();

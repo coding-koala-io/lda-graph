@@ -381,3 +381,22 @@ test('2723 R6: candidate unregistered/abstract documents promote, update, delete
   assert.equal(store(gw).state.docs['legacy-delete'].raw.v, 1);
   assert.equal((await items(gw)).length, 2);
 });
+
+test('2723 R7: rejected transition flushes prior writes and default claiming a shared type updates existing owner on re-index', async t => {
+  const dataDir = scratch(t);
+  let gw = await seed(t, {dataDir});
+  await candidate(gw, 'bad-candidate');
+  await put(gw, 'asset-live-pending-save', asset('must-persist'));
+  const validate = store(gw).validateTransition;
+  store(gw).validateTransition = () => { throw new Error('synthetic validation rejection'); };
+  assert.ok((await gw.gql('mutation{useNewAccountVersion}')).errors);
+  store(gw).validateTransition = validate;
+  assert.equal(store(gw).savedRevision, store(gw).revision);
+  const diskText = readFileSync(join(dataDir, 'default', 'store.ndjson'), 'utf8');
+  assert.ok(diskText.includes('asset-live-pending-save'));
+  const defaultWithSharedAsset = structuredClone(MODEL);
+  defaultWithSharedAsset.contentTypes.cmp_PublicImageAsset = structuredClone(CMP.contentTypes.cmp_PublicImageAsset);
+  await types(gw, 'default', defaultWithSharedAsset);
+  await put(gw, 'asset-a', asset('reindexed-under-default'));
+  assert.equal(store(gw).state.owners['asset-a'], 'default');
+});

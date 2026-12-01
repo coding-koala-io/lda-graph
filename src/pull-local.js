@@ -231,12 +231,10 @@ async function perform(runtime, action, values) {
       if (errors.length || validateSchema(candidate).length) fail('Copied definitions cannot build a valid local schema. Last good local copy kept.');
       const last = {source: config.remote, client: config.client, contentSource: config.source, mode: config.mode, languages: config.languages, time: new Date().toISOString(), count: Object.keys(stage.docs).length, result: 'success', report: stage.report ?? {unresolvedLinks: []}};
       const {report, ...summary} = last;
-      const {synonyms, sourceSynonyms, pinnedCollections} = store.state.metadata;
+      const preserved = store.copyMetadata();
+      delete preserved.pull; delete preserved.liveTypesUpdated; delete preserved.liveTypesMethod; delete preserved.newTypesUpdated; delete preserved.newTypesMethod; delete preserved.oldSlotSince;
       next.state.webhooks = [...store.state.webhooks];
-      next.state.metadata = {
-        ...(synonyms !== undefined ? {synonyms: {...synonyms}} : {}),
-        ...(sourceSynonyms !== undefined ? {sourceSynonyms: Object.fromEntries(Object.entries(sourceSynonyms).map(([k, v]) => [k, {...v}]))} : {}),
-        ...(pinnedCollections !== undefined ? {pinnedCollections: structuredClone(pinnedCollections)} : {}),
+      next.state.metadata = {...next.state.metadata, ...preserved,
         pull: {...config, last, localGeneration: 0, lastGeneration: 0, history: [...config.history, summary].slice(-50)},
       };
       next.state.metadata.pull.lastFingerprint = fingerprint(next);

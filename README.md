@@ -157,7 +157,7 @@ Drafts are available only when indexed by your CMS. `--source` selects the REST 
 
 Every remote request defaults to a **10-second timeout**, including response-body reading, with at most **one request per second**, one pull per tenant, and at most two HTTP 429 retries. `Retry-After` seconds and dates are honoured. A wait over 60 seconds stops the pull so you can resume later, without retrying early. Redirects are refused. The only remote calls are query-only `POST /content/v2` (introspection and generated content queries) and, **only in draft mode**, `GET /api/content/v3/types?id=<source>`. The final transport boundary parses the GraphQL AST and refuses mutations, subscriptions, multiple operations and every other method/address/body kind.
 
-The existing data folder contains the active atomic store and a sensitive `pull-stage.json` checkpoint. A failed or partial pull keeps the last good content and schema. To continue:
+The existing data folder contains the active atomic store and a sensitive `pull-stage.ndjson` checkpoint. A failed or partial pull keeps the last good content and schema. To continue:
 
 ```powershell
 npm run pull -- pull --tenant my-site-pull --resume

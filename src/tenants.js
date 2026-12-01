@@ -276,7 +276,9 @@ export class TenantRegistry {
       if (oldFiles.length) { await fs.mkdir(backup); for (const name of oldFiles) await fs.rename(join(target, name), join(backup, name)); }
       for (const name of files) await fs.rename(join(this.config.dataDir, name), join(target, name));
       runtime.store.dispose();
-      runtime.store = new Store({dataDir: target, logger: this.logger, tenant: id, previousSlotHours: this.config.previousSlotHours}); runtime.rebuild();
+      runtime.store = new Store({dataDir: target, logger: this.logger, tenant: id, previousSlotHours: this.config.previousSlotHours, now: this.config.now, createJournalId: this.config.createJournalId});
+      runtime.store.validateTransition = nextState => buildSchema(mergeSourceModels(nextState.types), runtime.store, {strict: true});
+      runtime.rebuild();
     } finally { runtime.busy = false; }
   }
   /** Serialize dashboard edits so concurrent submissions cannot lose tenants. */

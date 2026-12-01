@@ -142,9 +142,9 @@ Slot mutations use Basic authentication through `/content/v2?cache=false` and re
 | --- | --- |
 | `GET /api/content/v3/sources` | Returns all sources with stored types as entries with id, label and description; `?id=<source>` returns that entry with 200, or 404 if its types are absent. |
 | `DELETE /api/content/v3/sources?id=<source>&mode=types` | Removes only that source's type model and rebuilds the merged schema, preserving documents. |
-| `DELETE /api/content/v3/sources?id=default&mode=reset` | Removes that source's type model, clears its documents in the selected slot (preserving documents owned by other sources) and removes previous state. |
-| `DELETE /api/content/v3/sources?id=<non-default-source>&mode=reset` | Removes that source's types and documents whose `__typename` or `_metadata.types` belongs to its content types in the selected slot. Other documents and slots are preserved. |
-| `DELETE /api/content/v2/data?id=default` | Clears documents in the selected slot and removes previous state. |
+| `DELETE /api/content/v3/sources?id=default&mode=reset` | Removes that source's type model, clears its documents in the selected slot (preserving documents owned by other sources) and, on the live slot, removes previous state. |
+| `DELETE /api/content/v3/sources?id=<non-default-source>&mode=reset` | Removes that source's types and documents. On the pending slot, changes stay isolated to pending; on the live slot, stale copies in pending and previous slots are also removed so a revert cannot restore a reset source. |
+| `DELETE /api/content/v2/data?id=default` | Clears documents in the selected slot and, on the live slot, removes previous state. |
 | `DELETE /account?language_routing=<locale>&softDelete=true` | Removes documents matching that locale in the selected slot. |
 
 These operations return HTTP 200 with `{}`. Source and data deletion do not perform the full administration reset.
