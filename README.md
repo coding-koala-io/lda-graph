@@ -490,9 +490,15 @@ Automatic recycling requires Windows plus both `BASE` and `SERVICE_ID`. [WinSW 2
 - Rebuilds replace only the CMS/default source; other sources remain current. Mutation language arguments are accepted but do not partition CMS promotion. Numeric factor/date decay scores are local approximations of the hosted scoring implementation.
 - Schema rebuild failures are logged and preserve the last valid schema. Unknown model types become JSON, invalid names are sanitized, and duplicate sanitized names are skipped. Large request bodies have a 64 MB limit.
 
+## Not supported yet
+
+These features are not supported in this release of LDA Local Graph:
+
+- **Cloud-only services (outside the scope of a local tool):** Graph Portal, Find account setup, and Personalized Search are not supported.
+
 ## Files
 
-`src/server.js` owns HTTP security and dispatch; `tenants.js` owns config/routing/lazy stores; `dashboard.js` renders management pages with `dashboard-routes.js` and `dashboard-data.js`; `explorer.js` renders the content explorer; `request-log.js` owns tenant logging; `graphql-handler.js` and `protocol-routes.js` handle query/push APIs; `auth.js` verifies preview JWTs; `store.js` owns operations/persistence; `normalize.js` owns document normalization; `model.js` supplies built-ins; `schema.js` generates graphql-js types; `query-engine.js` evaluates queries; `extract.js` extracts media text; `graphiql.js` renders the playground. `scripts/` contains the Windows service tooling. `test/` contains synthetic CMS payload/query fixtures and protocol, synchronization, preview, evaluator, schema, persistence, tenant, dashboard, explorer, service and observability tests.
+`src/server.js` owns HTTP security and dispatch; `tenants.js` owns config/routing/lazy stores; `dashboard.js` renders management pages with `dashboard-routes.js` and `dashboard-data.js`; `explorer.js` renders the content explorer; `request-log.js` owns tenant logging; `graphql-handler.js`, `protocol-routes.js` and `search-resources.js` handle query/push/search-management APIs; `webhook-sender.js` delivers registered webhooks; `auth.js` verifies HMAC and preview JWTs; `store.js` and `source-state.js` own operations, multi-source slot ownership and persistence; `pull-cli.js`, `pull-local.js`, `pull-policy.js`, `pull-schema.js` and `pull-credentials.js` implement optional read-only remote pull; `normalize.js` owns document normalization; `model.js` supplies built-ins; `schema.js` generates graphql-js types; `query-engine.js` evaluates queries; `extract.js` extracts media text; `graphiql.js` renders the playground. `scripts/` contains the Windows service tooling. `test/` contains synthetic CMS payload/query fixtures and protocol, synchronization, preview, evaluator, schema, persistence, tenant, dashboard, explorer, service, observability, pull, webhook and search-resource tests.
 
 ## Protocol details
 
