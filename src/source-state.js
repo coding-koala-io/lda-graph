@@ -79,7 +79,7 @@ export function partition(slot, cms, models, {strict = true} = {}) {
   return result;
 }
 
-export function combineCms(cms, external, {previousTypes = {}, validate = false} = {}) {
+export function combineCms(cms, external, {previousTypes = {}, validate = false, allowAbsentDefault = false} = {}) {
   if (validate) {
     for (const id of Object.keys(cms.owners)) if (Object.hasOwn(external.owners, id) && external.owners[id] != null) throw new Error(`Conflicting source document ID ${id}`);
     const definitions = model => ({...model?.contentTypes, ...model?.propertyTypes});
@@ -90,11 +90,11 @@ export function combineCms(cms, external, {previousTypes = {}, validate = false}
       }
     }
     if (Object.keys(external.types).length) {
-      if (!Object.hasOwn(cms.types, 'default')) throw new Error('CMS candidate lacks a default model required by external schemas');
+      if (!Object.hasOwn(cms.types, 'default') && !allowAbsentDefault) throw new Error('CMS candidate lacks a default model required by external schemas');
       // External fields can depend on shared CMS-defined bases/property types.
       // Keeping only the external model is insufficient if those dependencies change.
       const before = definitions(effectiveModel(mergeSourceModels({...previousTypes, default: previousTypes.default ?? {}})));
-      const after = definitions(effectiveModel(mergeSourceModels({...cms.types, ...external.types})));
+      const after = definitions(effectiveModel(mergeSourceModels({...external.types, default: cms.types.default ?? {}})));
       const pending = Object.values(external.types).flatMap(model => Object.keys(definitions(model)));
       const seen = new Set();
       while (pending.length) {

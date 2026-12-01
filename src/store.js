@@ -468,7 +468,7 @@ export class Store {
       // Validate even ignored staged external records: ambiguity must not be hidden.
       partition(replacement, false, models);
       const external = partition(previous, false, models);
-      Object.assign(next, combineCms(cms, external, {previousTypes: previous.types, validate: true}));
+      Object.assign(next, combineCms(cms, external, {previousTypes: previous.types, validate: true, allowAbsentDefault: !accept}));
       this.validateTransition?.(next);
       if (accept) {
         const old = partition(previous, true, models);

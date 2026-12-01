@@ -399,4 +399,14 @@ test('2723 R7: rejected transition flushes prior writes and default claiming a s
   await types(gw, 'default', defaultWithSharedAsset);
   await put(gw, 'asset-a', asset('reindexed-under-default'));
   assert.equal(store(gw).state.owners['asset-a'], 'default');
+  // Reverting a first CMS Smooth Rebuild back to a pre-CMS state where only DAM was registered succeeds.
+  const preCms = await gateway(t);
+  await types(preCms, 'cmp', CMP);
+  await put(preCms, 'asset-first', asset('pre-cms-dam'));
+  await candidate(preCms, 'first-cms-page');
+  assert.equal(await mutation(preCms, 'useNewAccountVersion'), 'Done');
+  assert.deepEqual(await ids(preCms, 'ArticlePage'), ['first-cms-page']);
+  assert.equal(await mutation(preCms, 'useOldAccountVersion'), 'Done');
+  assert.equal(store(preCms).state.types.default, undefined);
+  assert.equal(store(preCms).state.docs['asset-first'].normalized.Title, 'pre-cms-dam');
 });
