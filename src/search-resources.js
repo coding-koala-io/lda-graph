@@ -117,8 +117,10 @@ function handleItems({method, url, text, store, send}, collection, item) {
   if (method === 'GET') {
     if (item) return send(200, item);
     const phrase = url.searchParams.get('phrase');
-    const offset = Number(url.searchParams.get('offset')) || 0;
-    const limit = Number(url.searchParams.get('limit') ?? collection.items.length);
+    const rawOffset = Number(url.searchParams.get('offset'));
+    const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.trunc(rawOffset) : 0;
+    const rawLimit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : collection.items.length;
+    const limit = Number.isFinite(rawLimit) && rawLimit >= 0 ? Math.trunc(rawLimit) : collection.items.length;
     const matches = collection.items.filter(value => phrase == null || pinPhrases(value.phrases).includes(phrase.trim().toLowerCase()));
     // Get list of pinned items by collection id documents a minus prefix and newest-first default.
     const sort = url.searchParams.get('sort') || '-created_at';
