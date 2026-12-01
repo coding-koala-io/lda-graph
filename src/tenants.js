@@ -5,7 +5,7 @@ import {product} from './product.js';
 import {Store} from './store.js';
 import {buildSchema} from './schema.js';
 import {mergeSourceModels} from './content-sources.js';
-import {hmacCredentials, verifyHmac, verifyPreviewToken} from './auth.js';
+import {hmacCredentials, hmacTimestampValid, verifyHmac, verifyPreviewToken} from './auth.js';
 import {RequestLog} from './request-log.js';
 
 export const loopback = host => /^(localhost|\[?::1\]?|127(?:\.\d{1,3}){3}|::ffff:127(?:\.\d{1,3}){3})$/i.test(host);
@@ -62,7 +62,7 @@ export function authenticate(headers, url, config, graphql = false) {
 export class TenantRegistry {
   constructor(config, logger) {
     this.config = config; this.logger = logger; this.file = resolve(config.tenantsFile);
-    this.runtimes = new Map(); this.writeQueue = Promise.resolve();
+    this.runtimes = new Map(); this.writeQueue = Promise.resolve(); this.hmacNonces = new Map();
     this.loadedText = existsSync(this.file) ? readFileSync(this.file, 'utf8') : null;
     this.legacy = !existsSync(this.file);
     if (this.legacy) {
@@ -138,11 +138,12 @@ export class TenantRegistry {
     const checkTargets = () => { for (const move of moves) if (existsSync(move.to)) throw new Error(`Cannot rename tenant: target folder already exists: ${resolve(move.to)}`); };
     checkTargets();
     const evicted = [...this.runtimes].filter(([id]) => !active.has(id));
+    if (evicted.some(([, runtime]) => runtime.pullOperation || runtime.pullLease?.until > Date.now())) throw new Error('Cancel or finish the running pull before removing or renaming its tenant.');
     for (const [, runtime] of evicted) runtime.busy = true;
     const moved = [];
     try {
       for (const [, runtime] of evicted) if (runtime.store) {
-        runtime.store.dispose();
+        runtime.store.dispose({abort: false});
         await runtime.store.flush({onlyIfChanged: true});
       }
       checkTargets();
@@ -174,6 +175,10 @@ export class TenantRegistry {
     for (const entry of entries) { const runtime = this.runtimes.get(entry.id); if (runtime) runtime.tenant = entry; }
     this.migrateDefault();
   }
+  attachTransitionValidator(store) {
+    store.validateTransition = state => buildSchema(mergeSourceModels(state.types), store, {strict: true});
+    return store;
+  }
   find(id) { return this.entries.find(entry => entry.id === id); }
   get(id, load = true) {
     const tenant = this.find(id); if (!tenant) return null;
@@ -187,11 +192,11 @@ export class TenantRegistry {
       const folder = this.folder(this.config.dataDir, id);
       const size = folder === ':memory:' ? 0 : ['store.ndjson', 'store.json'].reduce((sum, file) => sum + (existsSync(join(folder, file)) ? statSync(join(folder, file)).size : 0), 0);
       this.logger.log(`[${id}] loading store (${(size / 1048576).toFixed(1)} MB)…`);
-      runtime.store = this.legacy && id === 'default' && this.config.store ? this.config.store : new Store({dataDir: folder, logger: this.logger, tenant: id, previousSlotHours: this.config.previousSlotHours, now: this.config.now, createJournalId: this.config.createJournalId});
+      runtime.store = this.attachTransitionValidator(this.legacy && id === 'default' && this.config.store ? this.config.store : new Store({dataDir: folder, logger: this.logger, tenant: id, previousSlotHours: this.config.previousSlotHours, now: this.config.now, createJournalId: this.config.createJournalId}));
       runtime.rebuild = () => {
         const conflicts = new Set();
         for (const slot of ['live', 'new']) {
-          const model = mergeSourceModels(runtime.store.slot(slot).types, (source, name) => conflicts.add(`${source}:${name}`));
+          const model = mergeSourceModels(runtime.store.view(slot).types, (source, name) => conflicts.add(`${source}:${name}`), {allowExternalOnly: slot === 'new' && !!runtime.store.state.slots.new});
           runtime.schemas[slot] = buildSchema(model, runtime.store, {previous: runtime.schemas[slot], logger: this.logger, onMutation: runtime.rebuild});
         }
         if (conflicts.size) (this.logger.warn ?? this.logger.error).call(this.logger, `Source type name clash; keeping the first definition (default takes precedence): ${[...conflicts].join(', ')}`);
@@ -201,11 +206,19 @@ export class TenantRegistry {
     }
     return runtime;
   }
+  canAcceptHmac(authorization) {
+    const credentials = hmacCredentials(authorization);
+    if (!credentials) return false;
+    const now = (this.config.now ?? Date.now)();
+    return hmacTimestampValid(credentials.timestamp, now) != null &&
+      this.entries.some(entry => entry.appKey === credentials.appKey && Boolean(entry.secret));
+  }
   routeHmac(authorization, method, target, bytes) {
     const credentials = hmacCredentials(authorization);
     if (!credentials) return null;
     const tenant = this.entries.find(entry => entry.appKey === credentials.appKey);
-    if (!tenant || !verifyHmac(credentials, tenant.secret, method, target, bytes)) return null;
+    const now = (this.config.now ?? Date.now)();
+    if (!tenant || !verifyHmac(credentials, tenant.secret, method, target, bytes, {now, seenNonces: this.hmacNonces})) return null;
     return {runtime: this.get(tenant.id), identity: 'hmac'};
   }
   route(headers, url, graphql = false) {
@@ -266,7 +279,8 @@ export class TenantRegistry {
       if (oldFiles.length) { await fs.mkdir(backup); for (const name of oldFiles) await fs.rename(join(target, name), join(backup, name)); }
       for (const name of files) await fs.rename(join(this.config.dataDir, name), join(target, name));
       runtime.store.dispose();
-      runtime.store = new Store({dataDir: target, logger: this.logger, tenant: id, previousSlotHours: this.config.previousSlotHours}); runtime.rebuild();
+      runtime.store = this.attachTransitionValidator(new Store({dataDir: target, logger: this.logger, tenant: id, previousSlotHours: this.config.previousSlotHours, now: this.config.now, createJournalId: this.config.createJournalId}));
+      runtime.rebuild();
     } finally { runtime.busy = false; }
   }
   /** Serialize dashboard edits so concurrent submissions cannot lose tenants. */

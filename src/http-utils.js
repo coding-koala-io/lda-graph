@@ -1,3 +1,5 @@
+export const ownValue = (object, key) => object && Object.hasOwn(object, key) ? object[key] : undefined;
+
 export function parseJson(body) {
   try { return JSON.parse(body); } catch { const error = new Error('Invalid JSON body'); error.status = 400; throw error; }
 }

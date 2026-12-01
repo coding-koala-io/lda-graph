@@ -1,6 +1,5 @@
 import {randomUUID} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
-import {isDeepStrictEqual} from 'node:util';
 import {documentStatus, valuesAt} from './normalize.js';
 
 // Webhook delivery requirement in docs/protocol.md: give local listeners two chances to recover within the 10-second window.
@@ -8,10 +7,11 @@ const retryDelays = [250, 500];
 const attemptTimeout = 1000;
 
 function matchesTopic(topics, {subject, action}) {
-  // Optimizely's Manage webhooks page defines subject and action wildcards.
+  // Optimizely's Manage webhooks page defines subject and action wildcards; Add webhook also shows singular topic.
   if (topics == null) return true;
-  return Array.isArray(topics) && (!topics.length || topics.some(topic =>
-    [subject, '*'].some(s => [action, '*'].some(a => topic === `${s}.${a}`))));
+  const list = typeof topics === 'string' ? [topics] : topics;
+  return Array.isArray(list) && (!list.length || list.some(topic =>
+    typeof topic === 'string' && [subject, '*'].some(s => [action, '*'].some(a => topic === `${s}.${a}`))));
 }
 
 function matchesFilters(filters, documents) {
@@ -101,9 +101,14 @@ export function queueSlotChanges(store, previous) {
   if (previous === current || !store.state.webhooks.length) return;
   const changes = [];
   for (const id of new Set([...Object.keys(previous), ...Object.keys(current)])) {
-    const before = Object.hasOwn(previous, id) ? previous[id].normalized : undefined;
-    const after = Object.hasOwn(current, id) ? current[id].normalized : undefined;
-    if (!isDeepStrictEqual(before, after)) changes.push([before, after]);
+    const prevRec = Object.hasOwn(previous, id) ? previous[id] : undefined;
+    const currRec = Object.hasOwn(current, id) ? current[id] : undefined;
+    if (prevRec === currRec) continue;
+    const unchanged = prevRec && currRec && prevRec.rawJson === currRec.rawJson &&
+      prevRec.normalized._modified === currRec.normalized._modified &&
+      prevRec.normalized._metadata?.locale === currRec.normalized._metadata?.locale &&
+      prevRec.normalized._deleted === currRec.normalized._deleted;
+    if (!unchanged) changes.push([prevRec?.normalized, currRec?.normalized]);
   }
   queueBulkChanges(store, changes);
 }

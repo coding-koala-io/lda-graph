@@ -167,24 +167,24 @@ test('source reset removes only matching source types/documents and types mode p
   assert.deepEqual(Object.keys(gw.server.store.state.docs).sort(), ['other', 'page']);
 });
 
-test('each slot merges its own sources and reset leaves other slots intact', async t => {
+test('CMS slots share current external sources and reset cannot be undone by revert', async t => {
   const gw = await seed(t);
   await gw.request('/_stream', {method: 'POST', body: batch(['live-asset', asset('live')]) + index('live-page')});
   await gw.gql('mutation{deployNewAccountVersion}');
   const headers = {'cg-deploy-new': 'true'};
   await gw.request('/api/content/v3/types?id=cmp', {method: 'PUT', body: CMP, headers});
-  assert.ok((await gw.gql('{cmp_PublicImageAsset{total}}', {}, {headers: {'cg-query-new': 'true'}})).errors, 'Additional sources require a default model for the schema');
+  assert.equal(success(await gw.gql('{cmp_PublicImageAsset{total}}', {}, {headers: {'cg-query-new': 'true'}}), 'cmp_PublicImageAsset').total, 1, 'Current external schema is queryable before candidate CMS types arrive');
   await gw.request('/api/content/v3/types', {method: 'PUT', body: MODEL, headers});
   await gw.request('/_stream', {method: 'POST', body: batch(['new-asset', asset('new')]) + index('new-page'), headers});
   const query = '{cmp_PublicImageAsset{items{Id}}}';
   assert.deepEqual(success(await gw.gql(query), 'cmp_PublicImageAsset').items, [{Id: 'live'}]);
-  assert.deepEqual(success(await gw.gql(query, {}, {headers: {'cg-query-new': 'true'}, auth: 'epi-single public'}), 'cmp_PublicImageAsset').items, [{Id: 'new'}]);
+  assert.deepEqual(success(await gw.gql(query, {}, {headers: {'cg-query-new': 'true'}, auth: 'epi-single public'}), 'cmp_PublicImageAsset').items, [{Id: 'live'}]);
   await gw.gql('mutation{useNewAccountVersion}');
   await gw.request('/api/content/v3/sources?id=cmp&mode=reset', {method: 'DELETE'});
   assert.deepEqual(Object.keys(gw.server.store.state.docs), ['new-page']);
-  assert.ok(gw.server.store.state.slots.old.docs['live-asset']);
+  assert.equal(gw.server.store.state.slots.old.docs['live-asset'], undefined);
   await gw.gql('mutation{useOldAccountVersion}');
-  assert.deepEqual(success(await gw.gql(query), 'cmp_PublicImageAsset').items, [{Id: 'live'}]);
+  assert.ok((await gw.gql(query)).errors, 'Revert must not restore a deliberately reset external schema');
 });
 
 test('per-source types persist across restart with live and pending merged schemas', async t => {
@@ -198,7 +198,7 @@ test('per-source types persist across restart with live and pending merged schem
   assert.deepEqual((await second.request('/api/content/v3/types')).data, MODEL);
   assert.deepEqual((await second.request('/api/content/v3/types?id=cmp')).data, CMP);
   assert.equal(success(await second.gql(ASSETS, {}, {auth: 'epi-single public'}), 'cmp_PublicImageAsset').items.length, 2);
-  assert.equal(success(await second.gql('{cmp_PublicImageAsset{total}}', {}, {headers: {'cg-query-new': 'true'}}), 'cmp_PublicImageAsset').total, 0);
+  assert.equal(success(await second.gql('{cmp_PublicImageAsset{total}}', {}, {headers: {'cg-query-new': 'true'}}), 'cmp_PublicImageAsset').total, 2);
 });
 
 test('dashboard sources count type membership once and explorer includes empty types from every source', async t => {

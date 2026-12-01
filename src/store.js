@@ -1,12 +1,14 @@
 import {randomUUID} from 'node:crypto';
-import {existsSync, readFileSync, readdirSync, renameSync, openSync, readSync, closeSync, promises as fs} from 'node:fs';
+import {existsSync, readFileSync, readdirSync, renameSync, openSync, readSync, closeSync, mkdirSync, writeSync, unlinkSync, promises as fs} from 'node:fs';
 import {join} from 'node:path';
 import {StringDecoder} from 'node:string_decoder';
 import {normalizeDocument, valuesAt} from './normalize.js';
 import {updateIndex} from './indexes.js';
 import {compactJournal} from './journal.js';
+import {inferOwner, ownerOf, recordedOwner, partition, combineCms, hasExternalSource} from './source-state.js';
 
-const emptySlot = () => ({types: {}, docs: {}, tombstones: {}});
+const EMPTY_TYPES = Object.freeze({});
+const emptySlot = () => ({types: {}, docs: {}, tombstones: {}, owners: {}});
 const own = (object, key) => Object.hasOwn(object, key);
 const objectMap = value => value && typeof value === 'object' && !Array.isArray(value) ? value : {};
 const assign = (object, key, value) => Object.defineProperty(object, key, {value, enumerable: true, writable: true, configurable: true});
@@ -35,7 +37,7 @@ function restoreDocument(record, id) {
 
 function restoreSlot(value) {
   const input = objectMap(value); const slot = emptySlot();
-  slot.types = objectMap(input.types); slot.tombstones = objectMap(input.tombstones);
+  slot.types = objectMap(input.types); slot.tombstones = objectMap(input.tombstones); slot.owners = objectMap(input.owners);
   for (const field of ['typesUpdated', 'typesMethod']) if (own(input, field)) slot[field] = input[field];
   for (const id in objectMap(input.docs)) if (own(input.docs, id)) {
     assign(slot.docs, id, restoreDocument(input.docs[id], id));
@@ -78,6 +80,7 @@ export class Store {
               if (ended) throw new Error('Records after end marker');
               if (!header) {
                 if (entry.record !== 'header' || entry.version !== 1) throw new Error('Invalid NDJSON header');
+                this.cmsSynced = entry.cmsSynced === true;
                 header = true; continue;
               }
               if (entry.record === 'end') { ended = true; continue; }
@@ -87,10 +90,18 @@ export class Store {
                 if (!['new', 'old'].includes(entry.slot)) throw new Error('Invalid slot');
                 for (const field of ['typesUpdated', 'typesMethod']) if (own(entry, field)) target[field] = entry[field];
               }
-              else if (['types', 'docs', 'tombstones'].includes(entry.record)) assign(target[entry.record], entry.id, entry.record === 'docs' ? restoreDocument(entry.value, entry.id) : entry.value);
+              else if (['types', 'docs', 'tombstones', 'owners'].includes(entry.record)) assign(target[entry.record], entry.id, entry.record === 'docs' ? restoreDocument(entry.value, entry.id) : entry.value);
               else if (['journals', 'jobs'].includes(entry.record)) assign(loaded[entry.record], entry.id, entry.record === 'journals' ? compactJournal(entry.value) : entry.value);
               else if (entry.record === 'webhook') loaded.webhooks.push(entry.value);
-              else if (entry.record === 'metadata') loaded.metadata = objectMap(entry.value);
+              else if (entry.record === 'metadata') {
+                const {__owners, ...rest} = objectMap(entry.value);
+                loaded.metadata = rest;
+                const savedOwners = objectMap(__owners);
+                for (const [id, owner] of Object.entries(objectMap(savedOwners.live))) assign(loaded.owners, id, owner);
+                for (const slot of ['new', 'old']) if (loaded.slots[slot] && savedOwners[slot]) {
+                  for (const [id, owner] of Object.entries(objectMap(savedOwners[slot]))) assign(loaded.slots[slot].owners, id, owner);
+                }
+              }
               else throw new Error(`Unknown record type ${entry.record}`);
             }
             if (!header || !ended) throw new Error('Incomplete NDJSON store');
@@ -129,8 +140,8 @@ export class Store {
     return this.state.slots.old && this.previousSlotHours ? new Date(Date.parse(this.state.metadata.oldSlotSince) + this.previousSlotHours * 3600000).toISOString() : null;
   }
   get disposalSignal() { return this.#disposal.signal; }
-  dispose() {
-    this.#disposal.abort();
+  dispose({abort = true} = {}) {
+    if (abort) this.#disposal.abort();
     clearInterval(this.expiryTimer); clearTimeout(this.timer); this.timer = null;
   }
   slot(name = 'live', create = false) {
@@ -138,7 +149,61 @@ export class Store {
     if (!this.state.slots.new && create) this.state.slots.new = emptySlot();
     return this.state.slots.new ?? emptySlot();
   }
-  changed() {
+  ownershipModels(slot = this.state) {
+    const a = slot.types; const b = this.state.types;
+    const c = this.state.slots.new?.types ?? EMPTY_TYPES;
+    const d = this.state.slots.old?.types ?? EMPTY_TYPES;
+    const key = slot === this.state ? 0 : slot === this.state.slots.new ? 1 : 2;
+    const rev = this.typesRevision ?? 0;
+    const entry = this._modelsCache?.[key];
+    if (entry && entry.rev === rev && entry.models[0] === a && entry.models[1] === b && entry.models[2] === c && entry.models[3] === d) return entry.models;
+    const models = [a, b, c, d];
+    (this._modelsCache ??= [])[key] = {rev, models};
+    return models;
+  }
+  view(name = 'live') {
+    if (name !== 'new') return this.state;
+    if (!this.state.slots.new) return emptySlot();
+    if (this.viewRevision === this.revision) return this.newView;
+    const candidate = this.state.slots.new;
+    const models = this.ownershipModels(candidate);
+    this.newView = combineCms(partition(candidate, true, models, {strict: false}), partition(this.state, false, models, {strict: false}));
+    this.viewRevision = this.revision;
+    return this.newView;
+  }
+  rememberOwners(target) {
+    for (const id of new Set([...Object.keys(target.docs), ...Object.keys(target.tombstones)])) {
+      const owner = recordedOwner(target, id, this.ownershipModels(target));
+      if (owner != null) assign(target.owners, id, owner);
+    }
+  }
+  resetSource(source, {slot = 'live', reset = false, onChange} = {}) {
+    // Pending resets are isolated; live external resets also clear stale copies.
+    const targets = slot === 'new' || source === 'default' ? [this.slot(slot, true)] : [this.state, ...Object.values(this.state.slots)];
+    for (const target of targets) {
+      this.rememberOwners(target);
+      delete target.types[source];
+      this.typesRevision = (this.typesRevision ?? 0) + 1;
+      if (reset) {
+        const models = this.ownershipModels(target);
+        const hasExternal = hasExternalSource(models) ||
+          Object.values(target.owners).some(o => typeof o === 'string' && o !== 'default');
+        for (const id of new Set([...Object.keys(target.owners), ...Object.keys(target.docs), ...Object.keys(target.tombstones)])) {
+          const owner = ownerOf(target, id, models);
+          if (owner === source || (source === 'default' && !hasExternal && owner == null)) {
+            const old = own(target.docs, id) ? target.docs[id] : null;
+            updateIndex(target.docs, id, old, null);
+            delete target.docs[id]; delete target.tombstones[id]; delete target.owners[id];
+            if (old && target === this.state) onChange?.(undefined, old.normalized, 'live');
+          }
+        }
+      }
+    }
+    if (slot === 'live' && source === 'default' && reset) { delete this.state.slots.old; delete this.state.metadata.oldSlotSince; }
+    this.changed();
+  }
+  changed({pull = false} = {}) {
+    if (!pull && this.state.metadata.pull) this.state.metadata.pull.localGeneration = (this.state.metadata.pull.localGeneration ?? 0) + 1;
     this.revision++;
     if (this.dataDir === ':memory:') return;
     this.dirtySince ??= Date.now();
@@ -165,13 +230,20 @@ export class Store {
     })().finally(() => { this.writing = null; });
     return this.writing;
   }
+  copyMetadata(metadata = this.state.metadata) {
+    const {synonyms, sourceSynonyms, ...rest} = metadata;
+    const cloned = structuredClone(rest);
+    if (synonyms !== undefined) cloned.synonyms = {...synonyms};
+    if (sourceSynonyms !== undefined) cloned.sourceSynonyms = Object.fromEntries(Object.entries(sourceSynonyms).map(([k, v]) => [k, {...v}]));
+    return cloned;
+  }
   async writeSnapshot() {
     const revision = this.revision;
     this.dirtySince = null;
     // Copy synchronously before the first await. Records are replaced, never edited.
-    const copySlot = slot => slot && ({...slot, types: structuredClone(slot.types), docs: {...slot.docs}, tombstones: {...slot.tombstones}});
+    const copySlot = slot => slot && ({...slot, types: structuredClone(slot.types), docs: {...slot.docs}, tombstones: {...slot.tombstones}, owners: {...slot.owners}});
     const state = {...copySlot(this.state), slots: {new: copySlot(this.state.slots.new), old: copySlot(this.state.slots.old)},
-      journals: {...this.state.journals}, jobs: {...this.state.jobs}, webhooks: [...this.state.webhooks], metadata: structuredClone(this.state.metadata)};
+      journals: {...this.state.journals}, jobs: {...this.state.jobs}, webhooks: [...this.state.webhooks], metadata: this.copyMetadata()};
     await fs.mkdir(this.dataDir, {recursive: true});
     const target = join(this.dataDir, 'store.ndjson');
     const handle = await fs.open(`${target}.tmp`, 'w');
@@ -180,25 +252,8 @@ export class Store {
       batch += line; size += Buffer.byteLength(line);
       if (size >= 65536) { const pending = handle.writeFile(batch); batch = ''; size = 0; return pending; }
     };
-    const write = entry => writeLine(JSON.stringify(entry) + '\n');
     try {
-      await write({record: 'header', version: 1});
-      for (const [slot, data] of [['live', state], ['new', state.slots.new], ['old', state.slots.old]]) {
-        if (!data) continue;
-        if (slot !== 'live') await write({record: 'slot', slot, typesUpdated: data.typesUpdated, typesMethod: data.typesMethod});
-        for (const record of ['types', 'docs', 'tombstones']) for (const id in data[record]) if (own(data[record], id)) {
-          const value = data[record][id];
-          // Preserve version-1 NDJSON raw objects without parsing the raw string.
-          const pending = record === 'docs'
-            ? writeLine(JSON.stringify({record, slot, id}).slice(0, -1) + ',"value":{"raw":' + value.rawJson + ',' + JSON.stringify({snapshotTime: value.normalized._modified, locale: value.normalized._metadata?.locale}).slice(1) + '}\n')
-            : write({record, slot, id, value});
-          if (pending) await pending;
-        }
-      }
-      for (const record of ['journals', 'jobs']) for (const id in state[record]) if (own(state[record], id)) { const pending = write({record, id, value: state[record][id]}); if (pending) await pending; }
-      for (const value of state.webhooks) { const pending = write({record: 'webhook', value}); if (pending) await pending; }
-      await write({record: 'metadata', value: state.metadata});
-      await write({record: 'end'});
+      for (const line of this.snapshotLines(state)) { const pending = writeLine(line); if (pending) await pending; }
       if (batch) await handle.writeFile(batch);
     } finally { await handle.close(); }
     await fs.rename(`${target}.tmp`, target);
@@ -210,11 +265,74 @@ export class Store {
       if (error.code !== 'ENOENT') this.logger.error(`Persistence warning: could not archive legacy store: ${error.message}`);
     }
   }
+  *snapshotLines(state) {
+    const line = entry => JSON.stringify(entry) + '\n';
+    yield line({record: 'header', version: 1, ...(this.cmsSynced ? {cmsSynced: true} : {})});
+    const ownersMeta = {};
+    for (const [slot, data] of [['live', state], ['new', state.slots.new], ['old', state.slots.old]]) {
+      if (!data) continue;
+      if (slot !== 'live') yield line({record: 'slot', slot, typesUpdated: data.typesUpdated, typesMethod: data.typesMethod});
+      if (Object.keys(data.owners ?? {}).length) ownersMeta[slot] = data.owners;
+      // Persist only v1 record types ('types', 'docs', 'tombstones') so 1.4.1 can read stores without quarantining.
+      for (const record of ['types', 'docs', 'tombstones']) for (const id of Object.keys(data[record] ?? {})) {
+        const value = data[record][id];
+        yield record === 'docs'
+          ? JSON.stringify({record, slot, id}).slice(0, -1) + ',"value":{"raw":' + value.rawJson + ',' + JSON.stringify({snapshotTime: value.normalized._modified, locale: value.normalized._metadata?.locale}).slice(1) + '}\n'
+          : line({record, slot, id, value});
+      }
+    }
+    for (const record of ['journals', 'jobs']) for (const id of Object.keys(state[record])) yield line({record, id, value: state[record][id]});
+    for (const value of state.webhooks) yield line({record: 'webhook', value});
+    yield line({record: 'metadata', value: Object.keys(ownersMeta).length ? {...state.metadata, __owners: ownersMeta} : state.metadata});
+    yield line({record: 'end'});
+  }
+  writeTransition(state) {
+    // Rare slot transitions use a synchronous atomic rename after draining saves.
+    // No ingestion can interleave between the durable commit and publication.
+    mkdirSync(this.dataDir, {recursive: true});
+    const target = join(this.dataDir, 'store.ndjson'); const temporary = `${target}.transition.tmp`;
+    let fd;
+    try {
+      fd = openSync(temporary, 'w');
+      let batch = ''; let size = 0;
+      const writeBatch = () => {
+        const bytes = Buffer.from(batch); let offset = 0;
+        while (offset < bytes.length) offset += writeSync(fd, bytes, offset, bytes.length - offset);
+        batch = ''; size = 0;
+      };
+      for (const line of this.snapshotLines(state)) { batch += line; size += Buffer.byteLength(line); if (size >= 65536) writeBatch(); }
+      if (batch) writeBatch();
+      closeSync(fd); fd = undefined;
+      renameSync(temporary, target);
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+      try { unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') this.logger.error(`Transition cleanup failed: ${error.message}`); }
+    }
+  }
+  async mutateDurably(name, onTransition) {
+    if (this.dataDir !== ':memory:') {
+      // Persist prior writes first so a rejected transition never loses acknowledged writes,
+      // and drain any concurrent save so it cannot overwrite the synchronous transition rename.
+      do { await this.flush({onlyIfChanged: true}); } while (this.writing);
+    }
+    const previous = this.state.docs;
+    const result = this.mutate(name, {durable: this.dataDir !== ':memory:'});
+    onTransition?.(previous);
+    return result;
+  }
   setTypes(model, {slot = 'live', merge = false, source = 'default'} = {}) {
     const target = this.slot(slot, true);
+    this.rememberOwners(target);
     const old = own(target.types, source) ? target.types[source] : {};
     const next = merge ? {...old, ...model, contentTypes: {...old.contentTypes, ...model.contentTypes}, propertyTypes: {...old.propertyTypes, ...model.propertyTypes}} : structuredClone(model);
     Object.defineProperty(target.types, source, {value: next, enumerable: true, writable: true, configurable: true});
+    this.typesRevision = (this.typesRevision ?? 0) + 1;
+    if (source === 'default') {
+      const models = this.ownershipModels(target);
+      for (const [id, record] of Object.entries(target.docs)) {
+        if (inferOwner(record.normalized, models) === 'default') assign(target.owners, id, 'default');
+      }
+    }
     this.state.metadata[`${slot}TypesUpdated`] = new Date(this.now()).toISOString();
     this.state.metadata[`${slot}TypesMethod`] = merge ? 'POST' : 'PUT';
     this.changed();
@@ -225,10 +343,18 @@ export class Store {
     const old = own(target.docs, id) ? target.docs[id] : null;
     if (snapshotTime && (Date.parse(old?.normalized._modified) > Date.parse(snapshotTime) || Date.parse(own(target.tombstones, id) ? target.tombstones[id] : null) > Date.parse(snapshotTime))) return {Status: 200, _index: 'default', _id: id, Result: 'noop'};
     const record = normalizeDocument(raw, id, snapshotTime, locale);
+    const models = this.ownershipModels(target);
+    let owner = inferOwner(record.normalized, models);
+    const previousOwner = recordedOwner(target, id, models);
+    if (owner == null) owner = previousOwner;
+    // Candidate-slot ('new') or single-source ingestion is provisional CMS content unless an external schema claims it.
+    if (owner == null && (slot === 'new' || !hasExternalSource(models))) owner = {fallback: 'default'};
+    if (typeof previousOwner === 'string' && typeof owner === 'string' && previousOwner !== owner) throw new Error(`Conflicting source document ID ${id}`);
+    assign(target.owners, id, owner);
     updateIndex(target.docs, id, old, record);
     assign(target.docs, id, record);
     this.changed();
-    onChange?.(record.normalized, old?.normalized);
+    onChange?.(record.normalized, old?.normalized, slot);
     return {Status: old ? 200 : 201, _index: 'default', _id: id, Result: old ? 'updated' : 'created'};
   }
   delete(id, {slot = 'live', hard = true, snapshotTime, onChange} = {}) {
@@ -236,14 +362,22 @@ export class Store {
     const target = this.slot(slot, true);
     const exists = own(target.docs, id);
     if (snapshotTime && (Date.parse(exists ? target.docs[id].normalized._modified : null) > Date.parse(snapshotTime) || Date.parse(own(target.tombstones, id) ? target.tombstones[id] : null) > Date.parse(snapshotTime))) return {Status: 200, _index: 'default', _id: id, Result: 'noop'};
-    if (snapshotTime && Number.isFinite(Date.parse(snapshotTime))) assign(target.tombstones, id, snapshotTime);
+    const hasSnapshot = Boolean(snapshotTime && Number.isFinite(Date.parse(snapshotTime)));
+    if (hasSnapshot || own(target.tombstones, id)) {
+      const models = this.ownershipModels(target);
+      assign(target.owners, id, recordedOwner(target, id, models) ?? (slot === 'new' || !hasExternalSource(models) ? {fallback: 'default'} : null));
+    }
+    if (hasSnapshot) assign(target.tombstones, id, snapshotTime);
     if (exists) {
       const old = target.docs[id];
       const record = hard ? null : normalizeDocument({...old.raw, _deleted: true}, id, snapshotTime ?? old.normalized._modified, old.normalized._metadata?.locale);
       if (record) record.normalized = {...old.normalized, _deleted: true, ...(snapshotTime ? {_modified: snapshotTime} : {})};
       updateIndex(target.docs, id, old, record);
-      if (hard) delete target.docs[id]; else assign(target.docs, id, record);
-      onChange?.(undefined, old.normalized);
+      if (hard) {
+        delete target.docs[id];
+        if (!own(target.tombstones, id)) delete target.owners[id];
+      } else assign(target.docs, id, record);
+      if (hard || !old.normalized._deleted) onChange?.(undefined, old.normalized, slot);
     }
     this.changed();
     return {Status: 200, _index: 'default', _id: id, Result: exists ? 'deleted' : 'not_found'};
@@ -310,50 +444,68 @@ export class Store {
     Object.defineProperty(this.state.jobs, job.id, {value: structuredClone({...job, details: normalizedDetails, ts: new Date(this.now()).toISOString(), ogJobId: jobHeader ?? job.id}), enumerable: true, writable: true, configurable: true});
     this.trim('jobs', 200); this.changed();
   }
+  journal(id) {
+    const key = id.replace(/^stream\//, '');
+    return own(this.state.journals, key) ? this.state.journals[key] : undefined;
+  }
   jobStatus(id) {
     if (!own(this.state.jobs, id)) return null;
     const details = Array.isArray(this.state.jobs[id]?.details) ? this.state.jobs[id].details.filter(detail => typeof detail?.id === 'string') : [];
-    const failingJournals = details.filter(d => this.state.journals[d.id.replace(/^stream\//, '')]?.errors).map(d => d.id);
+    const failingJournals = details.filter(d => this.journal(d.id)?.errors).map(d => d.id);
     return {id, status: failingJournals.length ? 'Error' : 'Success', failingJournals, error: null, totalJournalIds: details.length, succeededJournalIds: details.length - failingJournals.length, failedJournalIds: failingJournals.length, queuedJournalIds: 0};
   }
-  mutate(name) {
+  mutate(name, {durable = false} = {}) {
+    const previous = this.state;
+    const next = {...previous, slots: {...previous.slots}, metadata: this.copyMetadata(previous.metadata)};
     if (name === 'deployNewAccountVersion') {
-      this.state.slots.new = emptySlot();
-      delete this.state.metadata.newTypesUpdated; delete this.state.metadata.newTypesMethod;
-    }
-    else if (name === 'useNewAccountVersion' && this.state.slots.new) {
-      this.state.metadata.oldSlotSince = new Date().toISOString();
-      this.state.slots.old = {types: this.state.types, docs: this.state.docs, tombstones: this.state.tombstones};
-      for (const field of ['Updated', 'Method']) {
-        const value = this.state.metadata[`liveTypes${field}`];
-        if (value !== undefined) this.state.slots.old[`types${field}`] = value;
-      }
-      this.state.types = this.state.slots.new.types;
-      this.state.docs = this.state.slots.new.docs;
-      this.state.tombstones = this.state.slots.new.tombstones;
-      for (const field of ['TypesUpdated', 'TypesMethod']) {
-        if (this.state.metadata[`new${field}`]) this.state.metadata[`live${field}`] = this.state.metadata[`new${field}`];
-        else delete this.state.metadata[`live${field}`];
-        delete this.state.metadata[`new${field}`];
-      }
-      delete this.state.slots.new;
-    } else if (name === 'useOldAccountVersion' || name === 'abandonSlot') {
-      if (name === 'useOldAccountVersion' && this.state.slots.old) {
-        const old = this.state.slots.old;
-        this.state.types = old.types; this.state.docs = old.docs; this.state.tombstones = old.tombstones;
-        for (const field of ['Updated', 'Method']) {
-          if (old[`types${field}`] !== undefined) this.state.metadata[`liveTypes${field}`] = old[`types${field}`];
-          else delete this.state.metadata[`liveTypes${field}`];
+      next.slots.new = emptySlot();
+      delete next.metadata.newTypesUpdated; delete next.metadata.newTypesMethod;
+    } else if ((name === 'useNewAccountVersion' && next.slots.new) || (name === 'useOldAccountVersion' && next.slots.old)) {
+      const accept = name === 'useNewAccountVersion';
+      const replacement = next.slots[accept ? 'new' : 'old'];
+      const models = this.ownershipModels(replacement);
+      const cms = partition(replacement, true, models);
+      // Validate even ignored staged external records: ambiguity must not be hidden.
+      partition(replacement, false, models);
+      const external = partition(previous, false, models);
+      Object.assign(next, combineCms(cms, external, {previousTypes: previous.types, validate: true, allowAbsentDefault: !accept}));
+      this.validateTransition?.(next);
+      if (accept) {
+        const old = partition(previous, true, models);
+        for (const id of Object.keys(cms.owners)) {
+          if (ownerOf(previous, id, models) != null) continue;
+          if (own(previous.docs, id) || own(previous.tombstones, id)) {
+            if (old.docs === previous.docs) old.docs = {...old.docs};
+            if (old.tombstones === previous.tombstones) old.tombstones = {...old.tombstones};
+            assign(old.owners, id, {fallback: 'default'});
+            if (own(previous.docs, id)) assign(old.docs, id, previous.docs[id]);
+            if (own(previous.tombstones, id)) assign(old.tombstones, id, previous.tombstones[id]);
+          }
         }
-        delete this.state.slots.old;
+        next.slots.old = old;
+        next.metadata.oldSlotSince = new Date(this.now()).toISOString();
+        for (const field of ['Updated', 'Method']) if (previous.metadata[`liveTypes${field}`] !== undefined) next.slots.old[`types${field}`] = previous.metadata[`liveTypes${field}`];
+      } else delete next.slots.old;
+      for (const field of ['Updated', 'Method']) {
+        const value = accept ? next.metadata[`newTypes${field}`] : replacement[`types${field}`];
+        if (value !== undefined) next.metadata[`liveTypes${field}`] = value;
+        else delete next.metadata[`liveTypes${field}`];
       }
-      if (!this.state.slots.old) delete this.state.metadata.oldSlotSince;
-      delete this.state.slots.new; delete this.state.metadata.newTypesUpdated; delete this.state.metadata.newTypesMethod;
-    }
-    this.changed(); return 'Done';
+      delete next.slots.new; delete next.metadata.newTypesUpdated; delete next.metadata.newTypesMethod;
+    } else if (name === 'useOldAccountVersion' || name === 'abandonSlot') {
+      delete next.slots.new; delete next.metadata.newTypesUpdated; delete next.metadata.newTypesMethod;
+    } else return 'Done'; // No candidate: keep rollback and all source state unchanged.
+    if (!next.slots.old) delete next.metadata.oldSlotSince;
+    if (next.metadata.pull) next.metadata.pull.localGeneration = (next.metadata.pull.localGeneration ?? 0) + 1;
+    if (durable) this.writeTransition(next); // Failure leaves every in-memory partition intact.
+    this.state = next;
+    this.changed({pull: true});
+    if (durable) { clearTimeout(this.timer); this.timer = null; this.savedRevision = this.revision; this.dirtySince = null; }
+    return 'Done';
   }
   reset() {
-    this.state.types = {}; this.state.docs = {}; this.state.tombstones = {}; this.state.journals = {}; this.state.jobs = {}; this.state.slots = {};
+    this.cmsSynced = false;
+    this.state.types = {}; this.state.docs = {}; this.state.tombstones = {}; this.state.owners = {}; this.state.journals = {}; this.state.jobs = {}; this.state.slots = {};
     this.state.metadata = {}; this.state.webhooks = [];
     this.changed();
   }

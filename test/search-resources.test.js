@@ -57,7 +57,7 @@ async function pinGuide(request, item = {}) {
 test('synonym slots expand equivalent words in both directions only when selected', async t => {
   const {request, search, gql} = await setup(t);
   await putSynonyms(request, 'sofa, couch', '?language_routing=en');
-  await putSynonyms(request, 'settee => sofa\r\nloveseat, couch', '?language_routing=en&synonym_slot=two');
+  await putSynonyms(request, 'settee => sofa\r\nloveseat, couch', '?language_routing=en&synonym_slot=TWO');
   assert.deepEqual((await search('sofa')).headings, [sofa]);
   assert.deepEqual((await search('SOFA', {slots: 'ONE'})).headings, [sofa, couch]);
   assert.deepEqual((await search('couch', {slots: 'ONE'})).headings, [couch, sofa]);
@@ -226,9 +226,8 @@ test('synonyms and pins accept signed HMAC requests and pins accept a tenant Bea
   const appKey = 'test-app';
   const key = Buffer.from('synthetic signing material');
   const {request} = await gateway(t, {appKey, secret: key.toString('base64')});
-  function hmac(method, path, body = '') {
-    const timestamp = Date.now();
-    const nonce = 'local-test';
+  let nonceCount = 0;
+  function hmac(method, path, body = '', timestamp = Date.now(), nonce = `local-test-${++nonceCount}`) {
     const digest = createHash('md5').update(body).digest('base64');
     const signature = createHmac('sha256', key).update([appKey, method, path, timestamp, nonce, digest].join('')).digest('base64');
     return `epi-hmac ${appKey}:${timestamp}:${nonce}:${signature}`;
@@ -237,8 +236,10 @@ test('synonyms and pins accept signed HMAC requests and pins accept a tenant Bea
   const file = 'sofa,couch';
   const auth = hmac('PUT', path, file);
   assert.equal((await request(path, {method: 'PUT', auth, body: file})).status, 204);
-  assert.equal((await request(path, {method: 'PUT', auth, body: 'sofa,settee'})).status, 401);
-  assert.equal((await request(synonymsPath, {method: 'PUT', auth, body: file})).status, 401);
+  assert.equal((await request(path, {method: 'PUT', auth, body: file})).status, 401);
+  assert.equal((await request(path, {method: 'PUT', auth: hmac('PUT', path, file, Date.now() - 600_000), body: file})).status, 401);
+  assert.equal((await request(path, {method: 'PUT', auth: hmac('PUT', path, file), body: 'sofa,settee'})).status, 401);
+  assert.equal((await request(synonymsPath, {method: 'PUT', auth: hmac('PUT', path, file), body: file})).status, 401);
   const body = JSON.stringify({title: 'Local pins', key: 'local-pins'});
   const collectionAuth = hmac('POST', collectionsPath, body);
   const created = await request(collectionsPath, {method: 'POST', auth: collectionAuth, body});
@@ -292,9 +293,12 @@ test('pinned lists sort collections and sort filtered items before applying offs
   const first = await addCollection('Zulu');
   assert.equal(first.status, 200);
   assert.equal((await addCollection('Alpha')).status, 200);
-  const collections = await request(`${collectionsPath}?sort=title:ASC`);
+  const collections = await request(`${collectionsPath}?sort=created_at:DESC`);
   assert.equal(collections.status, 200);
-  assert.deepEqual(collections.data.map(value => value.title), ['Alpha', 'Zulu']);
+  assert.ok(collections.data[0].createdAt >= collections.data[1].createdAt);
+  const byTitle = await request(`${collectionsPath}?sort=title:ASC`);
+  assert.equal(byTitle.status, 200);
+  assert.deepEqual(byTitle.data.map(value => value.title), ['Alpha', 'Zulu']);
   const itemsPath = `${collectionsPath}/${first.data.id}/items`;
   for (const [priority, phrases] of [[1, 'sofa'], [30, 'SOFA'], [20, 'sofa'], [100, 'desk']]) {
     const result = await request(itemsPath, {method: 'POST', body: {phrases, priority, targetKey: `key-${priority}`}});
@@ -336,4 +340,86 @@ test('selecting a synonym slot keeps indexed equality candidates when no files a
   assert.deepEqual(candidatesFor(docs, 'ArticlePage', args), [pinnedKey]);
   const {items} = success(await gql(`{ArticlePage(where: {_metadata: {key: {eq: "${pinnedKey}", synonyms: ONE}}}) {items {Heading}}}`), 'ArticlePage');
   assert.deepEqual(items.map(item => item.Heading), [pinnedHeading]);
+});
+
+test('strong direct non-synonym _or match outranks direct synonym-field match', async t => {
+  const {request, gql} = await setup(t);
+  await putSynonyms(request, 'sofa, couch', '?language_routing=en');
+  const body = index('boosted-direct-plus-synonym', document({
+    'Heading$$String___searchable': 'sofa',
+    'Tags$$String': ['couch'],
+  }));
+  assert.equal((await request('/_stream', {method: 'POST', body})).status, 200);
+  const {items} = success(await gql(`{
+    ArticlePage(locale: en, where: {_or: [
+      {Heading: {match: "sofa", boost: 5}},
+      {Tags: {contains: "sofa", synonyms: ONE}}
+    ]}) {items {_id Heading _score}}
+  }`), 'ArticlePage');
+  assert.equal(items[0]._id, 'boosted-direct-plus-synonym');
+  assert.ok(items[0]._score > 1);
+});
+
+test('synonym-enabled non-scoring filters preserve newest-first tie order', async t => {
+  const {request, gql} = await setup(t);
+  await putSynonyms(request, 'news, bulletin', '?language_routing=en');
+  const body = [
+    ['older', 'news', '2026-01-01T00:00:00Z'],
+    ['newer', 'news', '2026-02-01T00:00:00Z'],
+    ['synonym', 'bulletin', '2026-03-01T00:00:00Z'],
+  ].map(([id, heading, lastModified]) => index(id, document({
+    'Heading$$String___searchable': heading,
+    metadata: {lastModified},
+  }))).join('');
+  assert.equal((await request('/_stream', {method: 'POST', body})).status, 200);
+  const {items} = success(await gql(`{
+    ArticlePage(locale: en, where: {Heading: {eq: "news", synonyms: ONE}}) {items {_id _score}}
+  }`), 'ArticlePage');
+  assert.deepEqual(items.map(item => item._id), ['newer', 'older', 'synonym']);
+  assert.ok(items[0]._score > items[2]._score);
+});
+
+test('comma-separated pin phrases, GUID targetKey formats and PUT field preservation work together', async t => {
+  const {request, gql} = await setup(t);
+  const cms12Guid = '60000000-0000-4000-8000-000000000006';
+  const cms12Doc = {
+    ContentType: ['ArticlePage', 'Content'],
+    ContentLink: {GuidValue: cms12Guid},
+    Language: {Name: 'en'},
+    Status: 'Published',
+    Name: 'CMS 12 Pinned',
+    Heading: 'CMS 12 Pinned',
+    _rbac: ['r:Everyone:Read'],
+  };
+  assert.equal((await request('/_stream', {
+    method: 'POST',
+    body: JSON.stringify({index: {_id: 'cms12-pin-doc', language_routing: 'en'}}) + '\n' + JSON.stringify(cms12Doc) + '\n',
+  })).status, 200);
+  const collection = await request(collectionsPath, {method: 'POST', body: {title: 'Synonyms & Pins', key: 'sp', isActive: true}});
+  assert.equal(collection.status, 200);
+  const itemsPath = `${collectionsPath}/${collection.data.id}/items`;
+  const created = await request(itemsPath, {method: 'POST', body: {
+    phrases: 'sofa, couch', targetKey: cms12Guid.replaceAll('-', '').toUpperCase(),
+    language: 'en', priority: 5, isActive: false,
+  }});
+  assert.equal(created.status, 200);
+  assert.equal((await request(itemsPath, {method: 'POST', body: {
+    phrases: 'couch, loveseat', targetKey: cms12Guid.toLowerCase(), language: 'en',
+  }})).status, 409);
+  assert.equal((await request(`${itemsPath}?phrase=couch`)).data.length, 1);
+  // PUT omitting priority/isActive/language preserves existing fields.
+  const partialPut = await request(`${itemsPath}/${created.data.id}`, {method: 'PUT', body: {
+    phrases: 'sofa, couch', targetKey: cms12Guid.replaceAll('-', '').toUpperCase(),
+  }});
+  assert.equal(partialPut.status, 200);
+  assert.equal(partialPut.data.isActive, false);
+  assert.equal(partialPut.data.priority, 5);
+  assert.equal(partialPut.data.language, 'en');
+  assert.equal((await request(`${itemsPath}/${created.data.id}`, {method: 'PUT', body: {isActive: true}})).status, 200);
+  const {items} = success(await gql(`{
+    ArticlePage(locale: en, where: {Heading: {contains: "modular sofa"}}, pinned: {phrase: "couch", collections: [${JSON.stringify(collection.data.id)}]}) {
+      items { Heading }
+    }
+  }`), 'ArticlePage');
+  assert.equal(items[0].Heading, 'CMS 12 Pinned');
 });

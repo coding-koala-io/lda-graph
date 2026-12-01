@@ -1,26 +1,39 @@
 import {randomUUID} from 'node:crypto';
-import {parseJson} from './http-utils.js';
+import {parseJson, ownValue} from './http-utils.js';
 import {extractText} from './extract.js';
-import {documentHasType} from './content-sources.js';
 import {documentsForUpdate, queueBulkChanges, queueWebhooks} from './webhook-sender.js';
 import {handleSearchResources} from './search-resources.js';
-const ownValue = (object, key) => Object.hasOwn(object, key) ? object[key] : undefined;
-const wireJob = ({ts, ogJobId, ...job}) => job;
-const wireJournal = ({ts, ...journal}) => journal;
+
+const journalStatus = journal => journal?.errors ? 'CompletedWithErrors' : 'Completed';
+function wireJob({ts, ogJobId, ...job}, store) {
+  if (Array.isArray(job.details)) {
+    job.details = job.details.map(detail => {
+      if (typeof detail?.id !== 'string') return detail;
+      const status = journalStatus(store.journal(detail.id));
+      return Object.hasOwn(detail, 'Status') ? {...detail, Status: status, status} : {...detail, status};
+    });
+  }
+  return job;
+}
+const wireJournal = ({ts, ...journal}) => ({...journal, status: journalStatus(journal)});
 
 function clearSlotDocuments(store, target) {
   const previous = target.docs;
   target.docs = {};
-  delete store.state.slots.old;
-  delete store.state.metadata.oldSlotSince;
-  if (store.state.webhooks.length) {
-    queueBulkChanges(store, Object.values(previous).map(({normalized}) => [normalized]));
+  target.tombstones = {};
+  target.owners = {};
+  if (target === store.state) {
+    delete store.state.slots.old;
+    delete store.state.metadata.oldSlotSince;
+    if (store.state.webhooks.length) {
+      queueBulkChanges(store, Object.values(previous).map(({normalized}) => [normalized]));
+    }
   }
 }
 
 function deleteMatchingDocuments(store, slot, matches) {
   const changes = [];
-  const onChange = store.state.webhooks.length ? (_, before) => changes.push([before]) : undefined;
+  const onChange = slot === 'live' && store.state.webhooks.length ? (_, before) => changes.push([before]) : undefined;
   for (const [id, record] of Object.entries(store.slot(slot).docs)) {
     if (matches(record.normalized)) store.delete(id, {slot, onChange});
   }
@@ -38,10 +51,13 @@ function keyedTypes(types) {
 /** CMS push API, operating only on the already-routed tenant. */
 export async function handleProtocol({path, method, url, text, bytes, headers, store, rebuild, slot, source, send, diagnostic}) {
   if (handleSearchResources({path, method, url, text, store, send})) return true;
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) && store.state.metadata.pull) {
+    return send(409, {message: `This is a pulled tenant. Keep CMS synchronization on ${store.state.metadata.pull.normalTenant}; use that tenant's local keys.`});
+  }
   const cms12Types = path === '/contenttype' && method === 'POST';
   if (path === '/api/content/v3/types' || cms12Types) {
     if (method === 'GET') {
-      const model = ownValue(store.slot(slot).types, source);
+      const model = ownValue(store.view(slot).types, source);
       return send(model ? 200 : 404, model ?? {message: 'Types not found'});
     }
     if (['PUT', 'POST'].includes(method)) {
@@ -51,35 +67,37 @@ export async function handleProtocol({path, method, url, text, bytes, headers, s
         model.contentTypes = keyedTypes(model.contentTypes);
         model.propertyTypes = keyedTypes(model.propertyTypes);
       }
+      store.cmsSynced = true;
       store.setTypes(model, {slot, source, merge: !cms12Types && method === 'POST'}); rebuild(); return send(200, {});
     }
   }
   if (path === '/api/content/v3/sources') {
     if (method === 'GET') {
-      const sources = Object.keys(store.slot(slot).types).map(id => ({id, label: id, description: ''}));
+      const sources = Object.keys(store.view(slot).types).map(id => ({id, label: id, description: ''}));
       if (!url.searchParams.has('id')) return send(200, sources);
       const found = sources.find(s => s.id === source); return send(found ? 200 : 404, found ?? {message: 'Source not found'});
     }
     if (method === 'DELETE') {
-      const target = store.slot(slot, true);
-      const names = new Set(Object.keys(ownValue(target.types, source)?.contentTypes ?? {}));
-      delete target.types[source];
-      if (url.searchParams.get('mode') === 'reset') {
-        if (source === 'default') clearSlotDocuments(store, target);
-        else deleteMatchingDocuments(store, slot, doc => documentHasType(doc, names));
-      }
-      store.changed(); rebuild(); return send(200, {});
+      store.cmsSynced = true;
+      const changes = [];
+      const onChange = slot === 'live' && store.state.webhooks.length ? (_, before) => changes.push([before]) : undefined;
+      store.resetSource(source, {slot, reset: url.searchParams.get('mode') === 'reset', onChange});
+      rebuild();
+      queueBulkChanges(store, changes);
+      return send(200, {});
     }
   }
   if (method === 'DELETE' && path === '/api/content/v2/data') {
+    store.cmsSynced = true;
     clearSlotDocuments(store, store.slot(slot, true));
     store.changed();
     return send(200, {});
   }
   if (method === 'POST' && path === '/_stream') {
+    store.cmsSynced = true;
     const documents = [];
     const journalId = store.stream(text, slot, store.state.webhooks.length ?
-      (after, before) => { for (const doc of documentsForUpdate(after, before)) documents.push(doc); } : undefined);
+      (after, before, actionSlot) => { if (actionSlot === 'live') for (const doc of documentsForUpdate(after, before)) documents.push(doc); } : undefined);
     const journal = store.state.journals[journalId]; diagnostic.ops = journal.itemCount ?? journal.items.length; diagnostic.journal = journalId;
     queueWebhooks(store, {subject: 'bulk', action: 'completed'}, {journalId}, documents);
     return send(200, {journalId});
@@ -87,26 +105,28 @@ export async function handleProtocol({path, method, url, text, bytes, headers, s
   if (method === 'POST' && path.startsWith('/_doc/')) {
     const id = decodeURIComponent(path.slice(6));
     const targetSlot = url.searchParams.get('version') === 'new' ? 'new' : slot;
-    const onChange = store.state.webhooks.length ? (after, before) => {
+    const onChange = targetSlot === 'live' && store.state.webhooks.length ? (after, before) => {
       queueWebhooks(store, {subject: 'doc', action: 'updated'}, {docId: id}, documentsForUpdate(after, before));
     } : undefined;
     const result = store.upsert(id, parseJson(text), {slot: targetSlot, locale: url.searchParams.get('language_routing') ?? undefined, snapshotTime: headers.snapshottime, onChange});
+    store.cmsSynced = true;
     return send(200, {result: result.Result});
   }
-  if (method === 'POST' && path === '/journal/indexing') { store.addJob(parseJson(text), headers['og-job-id']); return send(200, {}); }
+  if (method === 'POST' && path === '/journal/indexing') { store.addJob(parseJson(text), headers['og-job-id']); store.cmsSynced = true; return send(200, {}); }
   if (method === 'GET' && path.startsWith('/journal/indexing/')) {
     const status = path.endsWith('/status');
     const id = decodeURIComponent(path.slice('/journal/indexing/'.length).replace(/\/status$/, ''));
     const job = ownValue(store.state.jobs, id);
-    const result = status ? store.jobStatus(id) : job && wireJob(job);
+    const result = status ? store.jobStatus(id) : job && wireJob(job, store);
     return send(result ? 200 : 404, result ?? {message: 'Job not found'});
   }
   if (method === 'GET' && path.startsWith('/journal/stream/')) {
-    const id = decodeURIComponent(path.slice('/journal/stream/'.length)).replace(/^stream\//, '');
-    const journal = ownValue(store.state.journals, id);
+    const id = decodeURIComponent(path.slice('/journal/stream/'.length));
+    const journal = store.journal(id);
     const result = journal && wireJournal(journal); return send(result ? 200 : 404, result ?? {message: 'Journal not found'});
   }
   if (method === 'DELETE' && path === '/account') {
+    store.cmsSynced = true;
     const locale = (url.searchParams.get('language_routing') ?? '').toLowerCase();
     deleteMatchingDocuments(store, slot, doc => (doc._metadata?.locale ?? '').toLowerCase() === locale);
     return send(200, {});

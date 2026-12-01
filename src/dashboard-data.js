@@ -3,7 +3,8 @@ import {join} from 'node:path';
 import {documentHasType} from './content-sources.js';
 import {queueBulkChanges} from './webhook-sender.js';
 
-export const ownValue = (object, key) => Object.hasOwn(object, key) ? object[key] : undefined;
+import {ownValue} from './http-utils.js';
+export {ownValue};
 export function jobs(runtime, limit = 50) {
   const store = runtime.store;
   return Object.values(store.state.jobs).filter(job => job && typeof job === 'object').slice(-limit).reverse().map(job => {
@@ -46,7 +47,7 @@ export function stats(runtime) {
 }
 export function documents(runtime, params, slot = 'live') {
   const q = (params.get('q') ?? '').toLowerCase();
-  return Object.values(runtime.store.slot(slot).docs).map(({normalized: doc}) => ({id: doc._id, key: doc._metadata?.key, type: doc.__typename, locale: doc._metadata?.locale, status: doc._metadata?.status, displayName: doc._metadata?.displayName, version: doc._metadata?.version}))
+  return Object.values(runtime.store.view(slot).docs).map(({normalized: doc}) => ({id: doc._id, key: doc._metadata?.key, type: doc.__typename, locale: doc._metadata?.locale, status: doc._metadata?.status, displayName: doc._metadata?.displayName, version: doc._metadata?.version}))
     .filter(doc => ['type', 'locale', 'status'].every(key => !params.get(key) || doc[key] === params.get(key)) && (!q || [doc.displayName, doc.key, doc.id].some(value => String(value ?? '').toLowerCase().includes(q))));
 }
 
@@ -57,12 +58,12 @@ export function clearTenant(runtime, what) {
   const changes = [];
   for (const slot of [state, state.slots.new, state.slots.old].filter(Boolean)) {
     if (all || what.includes('content')) {
-      if (!all && slot !== state.slots.old && state.webhooks.length) {
+      if (!all && slot === state && state.webhooks.length) {
         for (const {normalized} of Object.values(slot.docs)) changes.push([normalized]);
       }
       removed.docs = (removed.docs ?? 0) + Object.keys(slot.docs).length;
       removed.tombstones = (removed.tombstones ?? 0) + Object.keys(slot.tombstones).length;
-      slot.docs = {}; slot.tombstones = {};
+      slot.docs = {}; slot.tombstones = {}; slot.owners = {};
     }
     if (all || what.includes('types')) {
       for (const model of Object.values(slot.types)) {
@@ -80,8 +81,9 @@ export function clearTenant(runtime, what) {
   }
   if (all || what.includes('jobs')) { removed.jobs = Object.keys(state.jobs).length; removed.journals = Object.keys(state.journals).length; state.jobs = {}; state.journals = {}; }
   if (all || what.includes('requests')) Object.assign(removed, runtime.log.clear());
-  if (all) { removed.webhooks = state.webhooks.length; removed.newSlots = state.slots.new ? 1 : 0; state.webhooks = []; state.slots = {}; state.metadata = {}; }
-  store.changed();
+  if (all) { store.cmsSynced = false; const pull = state.metadata.pull; removed.webhooks = state.webhooks.length; removed.newSlots = state.slots.new ? 1 : 0; state.webhooks = []; state.slots = {}; state.metadata = pull ? {pull} : {}; }
+  const contentEdited = all || what.includes('content') || what.includes('types');
+  store.changed({pull: !contentEdited});
   runtime.rebuild();
   queueBulkChanges(store, changes);
   return removed;

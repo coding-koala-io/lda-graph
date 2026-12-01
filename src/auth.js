@@ -8,12 +8,33 @@ export function hmacCredentials(authorization) {
   return {appKey, timestamp, nonce, signature: Buffer.from(signature, 'base64')};
 }
 
-export function verifyHmac({appKey, timestamp, nonce, signature}, secret, method, target, bytes) {
+const HMAC_WINDOW_MS = 300_000;
+
+export function hmacTimestampValid(timestamp, now = Date.now()) {
+  const rawTime = Number(timestamp);
+  const timeMs = rawTime < 1e12 ? rawTime * 1000 : rawTime;
+  return Number.isFinite(timeMs) && Math.abs(now - timeMs) <= HMAC_WINDOW_MS ? timeMs : null;
+}
+
+export function verifyHmac({appKey, timestamp, nonce, signature}, secret, method, target, bytes, {now = Date.now(), seenNonces} = {}) {
   const key = Buffer.from(secret, 'base64');
   if (!key.length) return false;
+  const timeMs = hmacTimestampValid(timestamp, now);
+  if (timeMs == null) return false;
   const digest = createHash('md5').update(bytes).digest('base64');
   const expected = createHmac('sha256', key).update(appKey + method + target + timestamp + nonce + digest).digest();
-  return timingSafeEqual(expected, signature);
+  if (!timingSafeEqual(expected, signature)) return false;
+  if (seenNonces) {
+    if (seenNonces.size >= 4096) {
+      for (const [k, expiresAt] of seenNonces) if (expiresAt <= now) seenNonces.delete(k);
+      while (seenNonces.size >= 65536) seenNonces.delete(seenNonces.keys().next().value);
+    }
+    const replayKey = `${appKey}:${nonce}`;
+    const existingExpiry = seenNonces.get(replayKey);
+    if (existingExpiry != null && existingExpiry > now) return false;
+    seenNonces.set(replayKey, timeMs + HMAC_WINDOW_MS);
+  }
+  return true;
 }
 
 /** Decode CMS preview JWTs; secret is Base64 only for HMAC, never for Basic. */
