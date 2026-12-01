@@ -1,6 +1,5 @@
 import {randomUUID} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
-import {isDeepStrictEqual} from 'node:util';
 import {documentStatus, valuesAt} from './normalize.js';
 
 // Webhook delivery requirement in docs/protocol.md: give local listeners two chances to recover within the 10-second window.
@@ -101,9 +100,14 @@ export function queueSlotChanges(store, previous) {
   if (previous === current || !store.state.webhooks.length) return;
   const changes = [];
   for (const id of new Set([...Object.keys(previous), ...Object.keys(current)])) {
-    const before = Object.hasOwn(previous, id) ? previous[id].normalized : undefined;
-    const after = Object.hasOwn(current, id) ? current[id].normalized : undefined;
-    if (!isDeepStrictEqual(before, after)) changes.push([before, after]);
+    const prevRec = Object.hasOwn(previous, id) ? previous[id] : undefined;
+    const currRec = Object.hasOwn(current, id) ? current[id] : undefined;
+    if (prevRec === currRec) continue;
+    const unchanged = prevRec && currRec && prevRec.rawJson === currRec.rawJson &&
+      prevRec.normalized._modified === currRec.normalized._modified &&
+      prevRec.normalized._metadata?.locale === currRec.normalized._metadata?.locale &&
+      prevRec.normalized._deleted === currRec.normalized._deleted;
+    if (!unchanged) changes.push([prevRec?.normalized, currRec?.normalized]);
   }
   queueBulkChanges(store, changes);
 }

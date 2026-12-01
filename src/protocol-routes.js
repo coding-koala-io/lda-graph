@@ -1,10 +1,9 @@
 import {randomUUID} from 'node:crypto';
-import {parseJson} from './http-utils.js';
+import {parseJson, ownValue} from './http-utils.js';
 import {extractText} from './extract.js';
 import {documentHasType} from './content-sources.js';
 import {documentsForUpdate, queueBulkChanges, queueWebhooks} from './webhook-sender.js';
 import {handleSearchResources} from './search-resources.js';
-const ownValue = (object, key) => Object.hasOwn(object, key) ? object[key] : undefined;
 const wireJob = ({ts, ogJobId, ...job}) => job;
 const wireJournal = ({ts, ...journal}) => journal;
 
@@ -13,14 +12,14 @@ function clearSlotDocuments(store, target) {
   target.docs = {};
   delete store.state.slots.old;
   delete store.state.metadata.oldSlotSince;
-  if (store.state.webhooks.length) {
+  if (target === store.state && store.state.webhooks.length) {
     queueBulkChanges(store, Object.values(previous).map(({normalized}) => [normalized]));
   }
 }
 
 function deleteMatchingDocuments(store, slot, matches) {
   const changes = [];
-  const onChange = store.state.webhooks.length ? (_, before) => changes.push([before]) : undefined;
+  const onChange = slot === 'live' && store.state.webhooks.length ? (_, before) => changes.push([before]) : undefined;
   for (const [id, record] of Object.entries(store.slot(slot).docs)) {
     if (matches(record.normalized)) store.delete(id, {slot, onChange});
   }
@@ -79,7 +78,7 @@ export async function handleProtocol({path, method, url, text, bytes, headers, s
   if (method === 'POST' && path === '/_stream') {
     const documents = [];
     const journalId = store.stream(text, slot, store.state.webhooks.length ?
-      (after, before) => { for (const doc of documentsForUpdate(after, before)) documents.push(doc); } : undefined);
+      (after, before, actionSlot) => { if (actionSlot === 'live') for (const doc of documentsForUpdate(after, before)) documents.push(doc); } : undefined);
     const journal = store.state.journals[journalId]; diagnostic.ops = journal.itemCount ?? journal.items.length; diagnostic.journal = journalId;
     queueWebhooks(store, {subject: 'bulk', action: 'completed'}, {journalId}, documents);
     return send(200, {journalId});
@@ -87,7 +86,7 @@ export async function handleProtocol({path, method, url, text, bytes, headers, s
   if (method === 'POST' && path.startsWith('/_doc/')) {
     const id = decodeURIComponent(path.slice(6));
     const targetSlot = url.searchParams.get('version') === 'new' ? 'new' : slot;
-    const onChange = store.state.webhooks.length ? (after, before) => {
+    const onChange = targetSlot === 'live' && store.state.webhooks.length ? (after, before) => {
       queueWebhooks(store, {subject: 'doc', action: 'updated'}, {docId: id}, documentsForUpdate(after, before));
     } : undefined;
     const result = store.upsert(id, parseJson(text), {slot: targetSlot, locale: url.searchParams.get('language_routing') ?? undefined, snapshotTime: headers.snapshottime, onChange});

@@ -1,22 +1,38 @@
 import {randomUUID} from 'node:crypto';
-import {parseJson} from './http-utils.js';
+import {parseJson, ownValue} from './http-utils.js';
+import {comparable} from './normalize.js';
 
 export const searchLocale = value => String(value ?? '').replaceAll('_', '-').toLowerCase() || 'neutral';
+export const pinPhrases = value => String(value ?? '').split(',').map(phrase => phrase.trim().toLowerCase()).filter(Boolean);
+
+function pruneGroup(group, keep) {
+  if (!group) return undefined;
+  const next = Object.fromEntries(Object.entries(group).filter(([file]) => keep(file)));
+  return Object.keys(next).length ? next : undefined;
+}
 
 function handleSynonyms({method, url, text, store, send}) {
   const params = url.searchParams;
   const source = params.get('source_routing') || 'default';
   const locale = searchLocale(params.get('language_routing') ?? 'standard');
-  const slot = params.get('synonym_slot') ?? 'one';
+  const slot = (params.get('synonym_slot') ?? 'one').toLowerCase();
   const key = `${locale}:${slot}`;
   const metadata = store.state.metadata;
   // Store synonyms and List synonyms scope files by source, language and slot.
   const sourceFiles = metadata.sourceSynonyms ?? {};
-  const files = source === 'default' ? metadata.synonyms : Object.hasOwn(sourceFiles, source) ? sourceFiles[source] : undefined;
+  const files = source === 'default' ? metadata.synonyms : ownValue(sourceFiles, source);
   // Synonyms and Store synonyms document two independently configurable files per locale.
   if (!['one', 'two'].includes(slot)) return send(400, {message: 'Unknown synonym slot'});
   if (method === 'GET') return send(200, files?.[key] ?? '', 'text/plain; charset=utf-8');
   if (method === 'PUT' || method === 'DELETE') {
+    const updateSource = (id, keep) => {
+      const next = pruneGroup(id === 'default' ? metadata.synonyms : ownValue(sourceFiles, id), keep);
+      if (id === 'default') { if (next) metadata.synonyms = next; else delete metadata.synonyms; return; }
+      if (!Object.hasOwn(sourceFiles, id)) return;
+      const updated = {...sourceFiles};
+      if (next) updated[id] = next; else delete updated[id];
+      if (Object.keys(updated).length) metadata.sourceSynonyms = updated; else delete metadata.sourceSynonyms;
+    };
     if (method === 'PUT' && text.trim()) {
       const entries = text.split(/\r?\n/).filter(line => line.trim());
       // Synonyms documents the maximum entry count and UTF-8 entry size.
@@ -26,12 +42,15 @@ function handleSynonyms({method, url, text, store, send}) {
       if (source === 'default') metadata.synonyms = next;
       else metadata.sourceSynonyms = {...sourceFiles, [source]: next};
     } else if (method === 'PUT' || params.has('synonym_slot')) {
-      if (files) delete files[key];
+      updateSource(source, file => file !== key);
     } else {
       // Delete synonyms filters by source and language when supplied.
-      const selected = params.has('source_routing') ? [files] : [metadata.synonyms, ...Object.values(sourceFiles)];
-      for (const group of selected) for (const file of Object.keys(group ?? {})) {
-        if (!params.has('language_routing') || file.slice(0, file.lastIndexOf(':')) === locale) delete group[file];
+      const keep = file => params.has('language_routing') && file.slice(0, file.lastIndexOf(':')) !== locale;
+      if (params.has('source_routing')) updateSource(source, keep);
+      else {
+        updateSource('default', keep);
+        const updated = Object.fromEntries(Object.entries(sourceFiles).map(([id, group]) => [id, pruneGroup(group, keep)]).filter(([, next]) => next));
+        if (Object.keys(updated).length) metadata.sourceSynonyms = updated; else delete metadata.sourceSynonyms;
       }
     }
     store.changed();
@@ -43,10 +62,14 @@ function handleSynonyms({method, url, text, store, send}) {
 const collectionResult = ({items, ...collection}) => collection;
 const hasText = value => typeof value === 'string' && Boolean(value.trim());
 
+const sortFieldNames = new Map([['phrase', 'phrases'], ['created_at', 'createdAt'], ['updated_at', 'updatedAt'],
+  ['target_key', 'targetKey'], ['collection_id', 'collectionId'], ['is_active', 'isActive']]);
+
 function sortByField(values, field, descending) {
-  if (!values.length || !Object.hasOwn(values[0], field)) return values;
+  const property = sortFieldNames.get(field) ?? field;
+  if (!values.length || !Object.hasOwn(values[0], property)) return values;
   return values.toSorted((left, right) => {
-    const a = left[field]; const b = right[field];
+    const a = left[property]; const b = right[property];
     return (a < b ? -1 : a > b ? 1 : 0) * (descending ? -1 : 1);
   });
 }
@@ -91,13 +114,11 @@ function handleItems({method, url, text, store, send}, collection, item) {
     const phrase = url.searchParams.get('phrase');
     const offset = Number(url.searchParams.get('offset')) || 0;
     const limit = Number(url.searchParams.get('limit') ?? collection.items.length);
-    const matches = collection.items.filter(value => phrase == null || value.phrases.toLowerCase() === phrase.toLowerCase());
+    const matches = collection.items.filter(value => phrase == null || pinPhrases(value.phrases).includes(phrase.trim().toLowerCase()));
     // Get list of pinned items by collection id documents a minus prefix and newest-first default.
     const sort = url.searchParams.get('sort') || '-created_at';
     const field = sort.replace(/^-/, '');
-    const names = new Map([['phrase', 'phrases'], ['created_at', 'createdAt'], ['updated_at', 'updatedAt'],
-      ['target_key', 'targetKey'], ['collection_id', 'collectionId'], ['is_active', 'isActive']]);
-    const ordered = sortByField(matches, names.get(field) ?? field, sort.startsWith('-'));
+    const ordered = sortByField(matches, field, sort.startsWith('-'));
     return send(200, ordered.slice(offset, offset + limit));
   }
   if (method === 'DELETE') {
@@ -107,13 +128,21 @@ function handleItems({method, url, text, store, send}, collection, item) {
     return send(204, null);
   }
   if (method !== (item ? 'PUT' : 'POST')) return false;
-  const {phrases, targetKey, language = null, priority = 1000, isActive = true} = parseJson(text) ?? {};
+  const body = parseJson(text);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return send(400, {message: 'Invalid pinned item'});
+  const {phrases, targetKey, language = null, priority = 1000, isActive = true} = item ? {...item, ...body} : body;
+  const requestedPhrases = pinPhrases(phrases);
   // Create a new pinned item documents the payload fields and their defaults.
-  if (!hasText(phrases) || !hasText(targetKey) || (language !== null && typeof language !== 'string') ||
+  if (!requestedPhrases.length || !hasText(targetKey) || (language !== null && typeof language !== 'string') ||
       !Number.isFinite(priority) || typeof isActive !== 'boolean') return send(400, {message: 'Invalid pinned item'});
   // Pinned results requires a unique phrase, content key and language in each collection.
-  if (collection.items.some(other => other !== item && other.phrases.toLowerCase() === phrases.toLowerCase() &&
-      other.targetKey === targetKey && other.language === language)) return send(409, {message: 'Pinned item already exists'});
+  const normalizedTarget = comparable(targetKey);
+  const normalizedLanguage = language == null ? null : searchLocale(language);
+  if (collection.items.some(other => other !== item && comparable(other.targetKey) === normalizedTarget &&
+      (other.language == null ? null : searchLocale(other.language)) === normalizedLanguage &&
+      pinPhrases(other.phrases).some(p => requestedPhrases.includes(p)))) {
+    return send(409, {message: 'Pinned item already exists'});
+  }
   const now = new Date(store.now()).toISOString();
   const value = item ?? {id: randomUUID(), collectionId: collection.id, createdAt: now};
   Object.assign(value, {phrases, targetKey, language, priority, isActive, updatedAt: now});

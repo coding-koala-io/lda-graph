@@ -160,6 +160,9 @@ export function createServer(options = {}) {
         return send(result.status, result.html, 'text/html; charset=utf-8');
       }
       const signedManagement = (synonymsRoute || pinsRoute) && /^epi-hmac\s/i.test(request.headers.authorization ?? '');
+      if (signedManagement && !registry.canAcceptHmac(request.headers.authorization)) {
+        return send(401, {message: registry.legacy ? 'Invalid credentials' : 'Unknown or missing credentials'});
+      }
       let bytes = signedManagement ? await readBody(request) : Buffer.alloc(0);
       let identity = null;
       if (!adminRoute) {

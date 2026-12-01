@@ -3,7 +3,8 @@ import {join} from 'node:path';
 import {documentHasType} from './content-sources.js';
 import {queueBulkChanges} from './webhook-sender.js';
 
-export const ownValue = (object, key) => Object.hasOwn(object, key) ? object[key] : undefined;
+import {ownValue} from './http-utils.js';
+export {ownValue};
 export function jobs(runtime, limit = 50) {
   const store = runtime.store;
   return Object.values(store.state.jobs).filter(job => job && typeof job === 'object').slice(-limit).reverse().map(job => {
@@ -57,7 +58,7 @@ export function clearTenant(runtime, what) {
   const changes = [];
   for (const slot of [state, state.slots.new, state.slots.old].filter(Boolean)) {
     if (all || what.includes('content')) {
-      if (!all && slot !== state.slots.old && state.webhooks.length) {
+      if (!all && slot === state && state.webhooks.length) {
         for (const {normalized} of Object.values(slot.docs)) changes.push([normalized]);
       }
       removed.docs = (removed.docs ?? 0) + Object.keys(slot.docs).length;

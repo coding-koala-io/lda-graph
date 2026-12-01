@@ -93,6 +93,11 @@ test('publishing, unpublishing and deleting send one matching POST each', {timeo
     for (const delivery of deliveries) assertDelivery(delivery, {subject: 'bulk', action: 'completed'}, {journalId});
   }
   assert.equal(new Set(target.received.map(({body}) => body.id)).size, 3);
+  await writeBatch(gw, stream({delete: {_id: 'second-page', _hardDeleted: false}}));
+  await waitFor(() => target.received.length >= 8);
+  await writeBatch(gw, stream({delete: {_id: 'second-page', _hardDeleted: false}}));
+  await delay(100);
+  assert.equal(target.received.length, 8);
 });
 
 test('webhook in filters match exact list entries and unsupported operators fail to match', {timeout: 10000}, async t => {
@@ -321,4 +326,26 @@ test('removing a tenant after a failed delivery cancels its pending retries', {t
   await delay(900);
   assert.equal(target.received.length, 1);
   assert.deepEqual(warnings.filter(message => message.includes(id)), [`[default] Webhook ${id} attempt 1/3: HTTP 503`]);
+});
+
+test('pending-slot writes and clears do not fire webhooks until promoted', {timeout: 10000}, async t => {
+  const target = await listener(t);
+  const gw = await gateway(t);
+  await register(gw, target.url);
+  assert.deepEqual((await gw.gql('mutation { deployNewAccountVersion }')).data, {deployNewAccountVersion: 'Done'});
+  assert.equal((await gw.request('/_stream', {
+    method: 'POST', headers: {'cg-deploy-new': 'true'}, body: index('pending-1'),
+  })).status, 200);
+  assert.equal((await gw.request('/_stream', {
+    method: 'POST', body: JSON.stringify({index: {_id: 'pending-2', version: 'new'}}) + '\n' + JSON.stringify(document()) + '\n',
+  })).status, 200);
+  assert.equal((await gw.request('/_doc/pending-3?version=new', {method: 'POST', body: document()})).status, 200);
+  assert.equal((await gw.request('/api/content/v2/data?id=default', {method: 'DELETE', headers: {'cg-deploy-new': 'true'}})).status, 200);
+  assert.equal((await gw.request('/_doc/pending-3?version=new', {method: 'POST', body: document()})).status, 200);
+  await delay(100);
+  assert.equal(target.received.length, 0);
+  assert.deepEqual((await gw.gql('mutation { useNewAccountVersion }')).data, {useNewAccountVersion: 'Done'});
+  await waitFor(() => target.received.length > 0);
+  assert.equal(typeof target.received[0].body.data.journalId, 'string');
+  assertDelivery(target.received[0], {subject: 'bulk', action: 'completed'}, {journalId: target.received[0].body.data.journalId});
 });

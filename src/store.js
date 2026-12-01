@@ -129,8 +129,8 @@ export class Store {
     return this.state.slots.old && this.previousSlotHours ? new Date(Date.parse(this.state.metadata.oldSlotSince) + this.previousSlotHours * 3600000).toISOString() : null;
   }
   get disposalSignal() { return this.#disposal.signal; }
-  dispose() {
-    this.#disposal.abort();
+  dispose({abort = true} = {}) {
+    if (abort) this.#disposal.abort();
     clearInterval(this.expiryTimer); clearTimeout(this.timer); this.timer = null;
   }
   slot(name = 'live', create = false) {
@@ -170,8 +170,15 @@ export class Store {
     this.dirtySince = null;
     // Copy synchronously before the first await. Records are replaced, never edited.
     const copySlot = slot => slot && ({...slot, types: structuredClone(slot.types), docs: {...slot.docs}, tombstones: {...slot.tombstones}});
+    const copyMetadata = () => {
+      const {synonyms, sourceSynonyms, ...rest} = this.state.metadata;
+      const cloned = structuredClone(rest);
+      if (synonyms !== undefined) cloned.synonyms = {...synonyms};
+      if (sourceSynonyms !== undefined) cloned.sourceSynonyms = Object.fromEntries(Object.entries(sourceSynonyms).map(([k, v]) => [k, {...v}]));
+      return cloned;
+    };
     const state = {...copySlot(this.state), slots: {new: copySlot(this.state.slots.new), old: copySlot(this.state.slots.old)},
-      journals: {...this.state.journals}, jobs: {...this.state.jobs}, webhooks: [...this.state.webhooks], metadata: structuredClone(this.state.metadata)};
+      journals: {...this.state.journals}, jobs: {...this.state.jobs}, webhooks: [...this.state.webhooks], metadata: copyMetadata()};
     await fs.mkdir(this.dataDir, {recursive: true});
     const target = join(this.dataDir, 'store.ndjson');
     const handle = await fs.open(`${target}.tmp`, 'w');
@@ -228,7 +235,7 @@ export class Store {
     updateIndex(target.docs, id, old, record);
     assign(target.docs, id, record);
     this.changed();
-    onChange?.(record.normalized, old?.normalized);
+    onChange?.(record.normalized, old?.normalized, slot);
     return {Status: old ? 200 : 201, _index: 'default', _id: id, Result: old ? 'updated' : 'created'};
   }
   delete(id, {slot = 'live', hard = true, snapshotTime, onChange} = {}) {
@@ -243,7 +250,7 @@ export class Store {
       if (record) record.normalized = {...old.normalized, _deleted: true, ...(snapshotTime ? {_modified: snapshotTime} : {})};
       updateIndex(target.docs, id, old, record);
       if (hard) delete target.docs[id]; else assign(target.docs, id, record);
-      onChange?.(undefined, old.normalized);
+      if (hard || !old.normalized._deleted) onChange?.(undefined, old.normalized, slot);
     }
     this.changed();
     return {Status: 200, _index: 'default', _id: id, Result: exists ? 'deleted' : 'not_found'};

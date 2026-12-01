@@ -55,7 +55,7 @@ Working on the code itself? See [Getting started from source](#getting-started-f
 
 ## What it doesn't do (read before you rely on it)
 
-- No semantic ranking, stemming or synonyms: search uses text relevance only.
+- No semantic ranking or language stemming: search uses text relevance and configured synonyms only.
 - No click tracking (`_track` returns null) or remote extraction.
 - One JavaScript thread; small and medium development sites, not load testing.
 - Behaviour and limits differ from the real service. Always test against Optimizely Graph before release.
@@ -413,8 +413,8 @@ Automatic recycling requires Windows plus both `BASE` and `SERVICE_ID`. [WinSW 2
 - Queries still run on one JavaScript thread. Type, ID, key and URL indexes narrow candidates; general predicates and aggregations still scan their candidates. The full-text-only cache avoids repeated tokenization; field searches retokenize to stay within the measured memory budget. Recycling pauses availability while the wrapper restarts; standalone positive thresholds also exit 75 and require a restart supervisor. `LOG_DIR=:memory:` cannot retain the cooldown across restarts.
 - For public queries, documents belonging to a non-default content source with no `_metadata.status` are treated as Published. Everyone-read ACL, expiry and deletion checks still apply. This visibility rule is an approximation of the real service; Basic and preview behavior is unchanged.
 - Click tracking cannot round-trip locally: the CMS only forwards HTTPS URLs on `*.cg.optimizely.com`. `_track` returns null. The optional `_link` field is omitted.
-- Semantic ranking uses text relevance. Search has no language stemming or synonym expansion; fuzzy matching uses the local edit-distance rules above.
-- This is an in-process local evaluator. Indexing and extraction run locally. `/extract` supports plain text, PDF and Word `.docx`. Unsupported binary formats return empty text. Registered webhooks receive matching content events as asynchronous JSON POSTs. The `pinned` argument is accepted and has no configured collections to apply. [Webhooks in the protocol reference](docs/protocol.md#webhooks)
+- Semantic ranking uses text relevance. Search has no language stemming; synonym expansion uses uploaded slot files and fuzzy matching uses the local edit-distance rules above.
+- This is an in-process local evaluator. Indexing and extraction run locally. `/extract` supports plain text, PDF and Word `.docx`. Unsupported binary formats return empty text. Registered webhooks receive matching content events as asynchronous JSON POSTs, and configured synonyms and pinned result collections apply to queries. [Synonyms and pinned results](docs/protocol.md#synonyms-and-pinned-results), [Webhooks](docs/protocol.md#webhooks)
 - Rebuilds swap the whole pending slot; mutation language arguments are accepted but do not partition promotion. Numeric factor/date decay scores are local approximations of the hosted scoring implementation.
 - Schema rebuild failures are logged and preserve the last valid schema. Unknown model types become JSON, invalid names are sanitized, and duplicate sanitized names are skipped. Large request bodies have a 64 MB limit.
 
