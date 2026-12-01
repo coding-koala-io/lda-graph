@@ -18,10 +18,12 @@ export function discoverCopy(introspection, languages) {
     if (type.name.startsWith('_') && type.name.endsWith('Generic')) continue;
     if (content.has(type.name)) continue;
     const args = new Map(field.args.map(arg => [arg.name, arg]));
-    if (!args.has('cursor') || !collection.getFields().cursor || !collection.getFields().total) throw new PullError('Remote content root has no complete cursor enumeration.');
+    const totalField = collection.getFields().total;
+    if (!args.has('cursor') || !collection.getFields().cursor || !totalField) throw new PullError('Remote content root has no complete cursor enumeration.');
     if (languages.length && !args.has('locale')) throw new PullError('Remote content root cannot select languages.');
+    const totalAll = Boolean(totalField.args?.some(arg => arg.name === 'all' && getNamedType(arg.type).name === 'Boolean'));
     content.add(type.name);
-    plans.push({name, type, args});
+    plans.push({name, type, args, totalAll});
   }
   if (!plans.length) throw new PullError('No supported concrete content roots were found. No local data changed.');
   const remoteLocales = new Set();
@@ -123,7 +125,8 @@ export function discoverCopy(introspection, languages) {
       declarations.push(`$locale: ${arg.type}`); arguments_.push('locale: $locale'); variables.locale = selected;
     }
     if (plan.args.has('variation')) arguments_.push('variation: {include: ALL}');
-    const query = `query LdaCopy(${declarations.join(', ')}) { ${plan.name}(${arguments_.join(', ')}) { items ${selection(plan.type)} cursor total } }`;
+    const totalSelection = plan.totalAll ? 'total(all: true)' : 'total';
+    const query = `query LdaCopy(${declarations.join(', ')}) { ${plan.name}(${arguments_.join(', ')}) { items ${selection(plan.type)} cursor ${totalSelection} } }`;
     if (validate(schema, parse(query)).length) throw new PullError('The remote schema cannot support a safe complete copy query.');
     return {root: plan.name, query, variables};
   });

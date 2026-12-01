@@ -231,7 +231,14 @@ async function perform(runtime, action, values) {
       if (errors.length || validateSchema(candidate).length) fail('Copied definitions cannot build a valid local schema. Last good local copy kept.');
       const last = {source: config.remote, client: config.client, contentSource: config.source, mode: config.mode, languages: config.languages, time: new Date().toISOString(), count: Object.keys(stage.docs).length, result: 'success', report: stage.report ?? {unresolvedLinks: []}};
       const {report, ...summary} = last;
-      next.state.metadata = {pull: {...config, last, localGeneration: 0, lastGeneration: 0, history: [...config.history, summary].slice(-50)}};
+      const {synonyms, sourceSynonyms, pinnedCollections} = store.state.metadata;
+      next.state.webhooks = [...store.state.webhooks];
+      next.state.metadata = {
+        ...(synonyms !== undefined ? {synonyms: {...synonyms}} : {}),
+        ...(sourceSynonyms !== undefined ? {sourceSynonyms: Object.fromEntries(Object.entries(sourceSynonyms).map(([k, v]) => [k, {...v}]))} : {}),
+        ...(pinnedCollections !== undefined ? {pinnedCollections: structuredClone(pinnedCollections)} : {}),
+        pull: {...config, last, localGeneration: 0, lastGeneration: 0, history: [...config.history, summary].slice(-50)},
+      };
       next.state.metadata.pull.lastFingerprint = fingerprint(next);
       await next.flush(); await store.flush({onlyIfChanged: true}); unchanged();
       // Atomic disk promotion followed synchronously by the in-memory swap. Serving never sees staging.

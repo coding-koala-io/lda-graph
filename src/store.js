@@ -230,20 +230,20 @@ export class Store {
     })().finally(() => { this.writing = null; });
     return this.writing;
   }
+  copyMetadata(metadata = this.state.metadata) {
+    const {synonyms, sourceSynonyms, ...rest} = metadata;
+    const cloned = structuredClone(rest);
+    if (synonyms !== undefined) cloned.synonyms = {...synonyms};
+    if (sourceSynonyms !== undefined) cloned.sourceSynonyms = Object.fromEntries(Object.entries(sourceSynonyms).map(([k, v]) => [k, {...v}]));
+    return cloned;
+  }
   async writeSnapshot() {
     const revision = this.revision;
     this.dirtySince = null;
     // Copy synchronously before the first await. Records are replaced, never edited.
     const copySlot = slot => slot && ({...slot, types: structuredClone(slot.types), docs: {...slot.docs}, tombstones: {...slot.tombstones}, owners: {...slot.owners}});
-    const copyMetadata = () => {
-      const {synonyms, sourceSynonyms, ...rest} = this.state.metadata;
-      const cloned = structuredClone(rest);
-      if (synonyms !== undefined) cloned.synonyms = {...synonyms};
-      if (sourceSynonyms !== undefined) cloned.sourceSynonyms = Object.fromEntries(Object.entries(sourceSynonyms).map(([k, v]) => [k, {...v}]));
-      return cloned;
-    };
     const state = {...copySlot(this.state), slots: {new: copySlot(this.state.slots.new), old: copySlot(this.state.slots.old)},
-      journals: {...this.state.journals}, jobs: {...this.state.jobs}, webhooks: [...this.state.webhooks], metadata: copyMetadata()};
+      journals: {...this.state.journals}, jobs: {...this.state.jobs}, webhooks: [...this.state.webhooks], metadata: this.copyMetadata()};
     await fs.mkdir(this.dataDir, {recursive: true});
     const target = join(this.dataDir, 'store.ndjson');
     const handle = await fs.open(`${target}.tmp`, 'w');
@@ -311,8 +311,11 @@ export class Store {
   }
   async mutateDurably(name, onTransition) {
     if (this.dataDir !== ':memory:') {
-      // A queued save must never overwrite a later committed transition.
-      await this.flush({onlyIfChanged: true});
+      // Drain any save already in flight so it cannot overwrite the synchronous transition rename.
+      clearTimeout(this.timer);
+      this.timer = null;
+      this.pendingWrite = false;
+      if (this.writing) await this.writing;
     }
     const previous = this.state.docs;
     const result = this.mutate(name, {durable: this.dataDir !== ':memory:'});
@@ -449,7 +452,7 @@ export class Store {
   }
   mutate(name, {durable = false} = {}) {
     const previous = this.state;
-    const next = {...previous, slots: {...previous.slots}, metadata: structuredClone(previous.metadata)};
+    const next = {...previous, slots: {...previous.slots}, metadata: this.copyMetadata(previous.metadata)};
     if (name === 'deployNewAccountVersion') {
       next.slots.new = emptySlot();
       delete next.metadata.newTypesUpdated; delete next.metadata.newTypesMethod;
