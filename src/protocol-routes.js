@@ -50,9 +50,8 @@ function keyedTypes(types) {
 
 /** CMS push API, operating only on the already-routed tenant. */
 export async function handleProtocol({path, method, url, text, bytes, headers, store, rebuild, slot, source, send, diagnostic}) {
-  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
-    if (store.state.metadata.pull) return send(409, {message: `This is a pulled tenant. Keep CMS synchronization on ${store.state.metadata.pull.normalTenant}; use that tenant's local keys.`});
-    if (path !== '/clientlog' && path !== '/extract') store.cmsSynced = true;
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) && store.state.metadata.pull) {
+    return send(409, {message: `This is a pulled tenant. Keep CMS synchronization on ${store.state.metadata.pull.normalTenant}; use that tenant's local keys.`});
   }
   if (handleSearchResources({path, method, url, text, store, send})) return true;
   const cms12Types = path === '/contenttype' && method === 'POST';
@@ -68,6 +67,7 @@ export async function handleProtocol({path, method, url, text, bytes, headers, s
         model.contentTypes = keyedTypes(model.contentTypes);
         model.propertyTypes = keyedTypes(model.propertyTypes);
       }
+      store.cmsSynced = true;
       store.setTypes(model, {slot, source, merge: !cms12Types && method === 'POST'}); rebuild(); return send(200, {});
     }
   }
@@ -78,6 +78,7 @@ export async function handleProtocol({path, method, url, text, bytes, headers, s
       const found = sources.find(s => s.id === source); return send(found ? 200 : 404, found ?? {message: 'Source not found'});
     }
     if (method === 'DELETE') {
+      store.cmsSynced = true;
       const changes = [];
       const onChange = slot === 'live' && store.state.webhooks.length ? (_, before) => changes.push([before]) : undefined;
       store.resetSource(source, {slot, reset: url.searchParams.get('mode') === 'reset', onChange});
@@ -87,11 +88,13 @@ export async function handleProtocol({path, method, url, text, bytes, headers, s
     }
   }
   if (method === 'DELETE' && path === '/api/content/v2/data') {
+    store.cmsSynced = true;
     clearSlotDocuments(store, store.slot(slot, true));
     store.changed();
     return send(200, {});
   }
   if (method === 'POST' && path === '/_stream') {
+    store.cmsSynced = true;
     const documents = [];
     const journalId = store.stream(text, slot, store.state.webhooks.length ?
       (after, before, actionSlot) => { if (actionSlot === 'live') for (const doc of documentsForUpdate(after, before)) documents.push(doc); } : undefined);
@@ -106,9 +109,10 @@ export async function handleProtocol({path, method, url, text, bytes, headers, s
       queueWebhooks(store, {subject: 'doc', action: 'updated'}, {docId: id}, documentsForUpdate(after, before));
     } : undefined;
     const result = store.upsert(id, parseJson(text), {slot: targetSlot, locale: url.searchParams.get('language_routing') ?? undefined, snapshotTime: headers.snapshottime, onChange});
+    store.cmsSynced = true;
     return send(200, {result: result.Result});
   }
-  if (method === 'POST' && path === '/journal/indexing') { store.addJob(parseJson(text), headers['og-job-id']); return send(200, {}); }
+  if (method === 'POST' && path === '/journal/indexing') { store.addJob(parseJson(text), headers['og-job-id']); store.cmsSynced = true; return send(200, {}); }
   if (method === 'GET' && path.startsWith('/journal/indexing/')) {
     const status = path.endsWith('/status');
     const id = decodeURIComponent(path.slice('/journal/indexing/'.length).replace(/\/status$/, ''));
@@ -122,6 +126,7 @@ export async function handleProtocol({path, method, url, text, bytes, headers, s
     const result = journal && wireJournal(journal); return send(result ? 200 : 404, result ?? {message: 'Journal not found'});
   }
   if (method === 'DELETE' && path === '/account') {
+    store.cmsSynced = true;
     const locale = (url.searchParams.get('language_routing') ?? '').toLowerCase();
     deleteMatchingDocuments(store, slot, doc => (doc._metadata?.locale ?? '').toLowerCase() === locale);
     return send(200, {});

@@ -129,7 +129,7 @@ export function createServer(options = {}) {
         path = `/tenants/${registry.entries[0].id}/` + path.slice('/__debug/'.length);
       }
       const tenantRoute = /^\/tenants\/([^/]+)(?:\/|$)/.exec(path);
-      diagnostic.pull = /\/pull(?:\/|$)/.test(path);
+      diagnostic.pull = /^\/tenants\/[^/]+\/pull(?:\/|$)/.test(path);
       if (tenantRoute) {
         useRuntime(registry.get(decodeURIComponent(tenantRoute[1])));
         if (!runtime) return send(404, {message: 'Tenant not found'});

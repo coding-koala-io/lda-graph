@@ -7,6 +7,7 @@ import {updateIndex} from './indexes.js';
 import {compactJournal} from './journal.js';
 import {inferOwner, ownerOf, recordedOwner, partition, combineCms, hasExternalSource} from './source-state.js';
 
+const EMPTY_TYPES = Object.freeze({});
 const emptySlot = () => ({types: {}, docs: {}, tombstones: {}, owners: {}});
 const own = (object, key) => Object.hasOwn(object, key);
 const objectMap = value => value && typeof value === 'object' && !Array.isArray(value) ? value : {};
@@ -149,12 +150,22 @@ export class Store {
     return this.state.slots.new ?? emptySlot();
   }
   ownershipModels(slot = this.state) {
-    return [slot.types, this.state.types, this.state.slots.new?.types ?? {}, this.state.slots.old?.types ?? {}];
+    const a = slot.types; const b = this.state.types;
+    const c = this.state.slots.new?.types ?? EMPTY_TYPES;
+    const d = this.state.slots.old?.types ?? EMPTY_TYPES;
+    const key = slot === this.state ? 0 : slot === this.state.slots.new ? 1 : 2;
+    const rev = this.typesRevision ?? 0;
+    const entry = this._modelsCache?.[key];
+    if (entry && entry.rev === rev && entry.models[0] === a && entry.models[1] === b && entry.models[2] === c && entry.models[3] === d) return entry.models;
+    const models = [a, b, c, d];
+    (this._modelsCache ??= [])[key] = {rev, models};
+    return models;
   }
   view(name = 'live') {
     if (name !== 'new') return this.state;
+    if (!this.state.slots.new) return emptySlot();
     if (this.viewRevision === this.revision) return this.newView;
-    const candidate = this.slot('new');
+    const candidate = this.state.slots.new;
     const models = this.ownershipModels(candidate);
     this.newView = combineCms(partition(candidate, true, models, {strict: false}), partition(this.state, false, models, {strict: false}));
     this.viewRevision = this.revision;
@@ -172,6 +183,7 @@ export class Store {
     for (const target of targets) {
       this.rememberOwners(target);
       delete target.types[source];
+      this.typesRevision = (this.typesRevision ?? 0) + 1;
       if (reset) {
         const models = this.ownershipModels(target);
         const hasExternal = hasExternalSource(models) ||
@@ -313,6 +325,7 @@ export class Store {
     const old = own(target.types, source) ? target.types[source] : {};
     const next = merge ? {...old, ...model, contentTypes: {...old.contentTypes, ...model.contentTypes}, propertyTypes: {...old.propertyTypes, ...model.propertyTypes}} : structuredClone(model);
     Object.defineProperty(target.types, source, {value: next, enumerable: true, writable: true, configurable: true});
+    this.typesRevision = (this.typesRevision ?? 0) + 1;
     this.state.metadata[`${slot}TypesUpdated`] = new Date(this.now()).toISOString();
     this.state.metadata[`${slot}TypesMethod`] = merge ? 'POST' : 'PUT';
     this.changed();

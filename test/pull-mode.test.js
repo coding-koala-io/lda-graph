@@ -537,3 +537,24 @@ test('polymorphic interfaces and unions with conflicting concrete field shapes c
   await local.action('delete');
   assert.equal((await local.status()).config.allowed, false);
 });
+
+test('non-CMS management routes and failed bodies keep cmsSynced false, tenant id pull logs bodies, and absent new view is empty', async t => {
+  const remote = await fakeRemote(t);
+  const gw = await tenants(t);
+  assert.equal((await gw.request('/api/webhooks', {method: 'POST', body: {url: 'http://127.0.0.1:9/hook'}, auth: basic(B)})).status, 200);
+  assert.equal((await gw.request('/resources/synonyms?language_routing=en', {method: 'PUT', body: 'a, b', headers: {'Content-Type': 'text/plain'}, auth: basic(B)})).status, 204);
+  assert.equal((await gw.request('/api/pinned/collections', {method: 'POST', body: {title: 'Pins', key: 'pins', isActive: true}, auth: basic(B)})).status, 200);
+  assert.equal((await gw.request('/api/content/v3/types', {method: 'PUT', body: '{bad-json', headers: {'Content-Type': 'application/json'}, auth: basic(B)})).status, 400);
+  assert.equal(Boolean(gw.server.tenants.get(B.id).store.cmsSynced), false);
+  const local = localClient(gw.base, B.id, {fetchImpl: onlyLoopback});
+  await local.status();
+  assert.equal((await local.action('configure', {remote: remote.url, client: 'Synthetic', languages: ['en']})).config.client, 'Synthetic');
+  await gw.server.tenants.apply([...gw.server.tenants.entries, {id: 'pull', name: 'Pull Site', appKey: 'app-pull-1', secret: A.secret, singleKey: 'single-pull-1'}]);
+  assert.equal((await gw.request('/tenants/pull/docs', {auth: null})).status, 200);
+  assert.ok(gw.server.tenants.get('pull').log.recent.at(-1).resBody !== null);
+  const cmsStore = gw.server.tenants.get(A.id).store;
+  cmsStore.setTypes({contentTypes: {cmp_PublicImageAsset: {contentType: ['_Item'], properties: {Title: {type: 'String'}}}}}, {source: 'cmp'});
+  cmsStore.upsert('asset-1', {__typename: 'cmp_PublicImageAsset', Title: 'Asset', _rbac: ['r:Everyone:Read']});
+  assert.deepEqual(cmsStore.view('new').docs, {});
+  assert.deepEqual(cmsStore.view('new').types, {});
+});
