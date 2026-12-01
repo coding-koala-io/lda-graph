@@ -560,7 +560,7 @@ test('non-CMS management routes and failed bodies keep cmsSynced false, tenant i
 });
 
 test('pulled tenants accept synonyms and pins, slot-only synonym DELETE covers all languages, and string topic webhooks match', async t => {
-  const {gw, options} = await setup(t);
+  const {gw, options, remote} = await setup(t);
   await runPull(options);
   assert.equal((await gw.request('/resources/synonyms?language_routing=en&synonym_slot=two', {method: 'PUT', body: 'one, Synthetic', headers: {'Content-Type': 'text/plain'}, auth: basic(B)})).status, 204);
   assert.equal((await gw.request('/resources/synonyms?language_routing=sv&synonym_slot=two', {method: 'PUT', body: 'ett, Synthetic', headers: {'Content-Type': 'text/plain'}, auth: basic(B)})).status, 204);
@@ -581,4 +581,73 @@ test('pulled tenants accept synonyms and pins, slot-only synonym DELETE covers a
   for (let i = 0; i < 40 && !delivered.length; i++) await sleep(20);
   assert.equal(delivered.length, 1);
   assert.equal(delivered[0].data.docId, 'str-topic');
+  const pullHookRes = await gw.request('/api/webhooks', {method: 'POST', body: {url: `http://127.0.0.1:${hookServer.address().port}/pull-hook`, topic: 'bulk.completed'}, auth: basic(B)});
+  assert.equal(pullHookRes.status, 200);
+  assert.equal((await gw.request('/extract', {method: 'POST', body: 'hello pulled extract', headers: {'Content-Type': 'text/plain'}, auth: basic(B)})).status, 200);
+  assert.equal((await gw.request('/clientlog', {method: 'POST', body: {level: 'info', message: 'client ok'}, auth: basic(B)})).status, 204);
+  const fortySynonyms = Array.from({length: 40}, (_, idx) => `synterm${idx + 1}`).join(', ');
+  await gw.request('/resources/synonyms?language_routing=en', {
+    method: 'PUT',
+    body: `one, crimson, ${fortySynonyms}\nred => scarlet`,
+    headers: {'Content-Type': 'text/plain'},
+    auth: basic(B),
+  });
+  const multiMatch = await gw.gql('{CopyPage(locale:en, where:{Heading:{match:"UnknownWord synterm40", synonyms:ONE}}){items{_id}}}', {}, {auth: 'epi-single ' + B.singleKey});
+  assert.deepEqual(multiMatch.data.CopyPage.items, [{_id: 'one'}]);
+  const phraseMatch = await gw.gql('{CopyPage(locale:en, where:{Heading:{phrase:"Synthetic crimson", synonyms:ONE}}){items{_id}}}', {}, {auth: 'epi-single ' + B.singleKey});
+  assert.deepEqual(phraseMatch.data.CopyPage.items, [{_id: 'one'}]);
+  const fuzzyMatch = await gw.gql('{CopyPage(locale:en, where:{Heading:{fuzzy:"UnknonWord crimson", synonyms:ONE}}){items{_id}}}', {}, {auth: 'epi-single ' + B.singleKey});
+  assert.deepEqual(fuzzyMatch.data.CopyPage.items, [{_id: 'one'}]);
+  const oneWayRank = await gw.gql('{CopyPage(locale:en, orderBy:{_ranking:RELEVANCE}, where:{Heading:{match:"red Synthetic one", synonyms:ONE}}){items{_id _score}}}', {}, {auth: 'epi-single ' + B.singleKey});
+  assert.equal(oneWayRank.data.CopyPage.items[0]._id, 'one');
+  assert.equal(oneWayRank.data.CopyPage.items[0]._score >= 2, true);
+  delivered.length = 0;
+  remote.store.upsert('three', makeDoc('three'));
+  await runPull(options);
+  for (let i = 0; i < 40 && !delivered.length; i++) await sleep(20);
+  assert.equal(delivered.length, 1);
+  assert.deepEqual(delivered[0].type, {subject: 'bulk', action: 'completed'});
+  const journalRes = await gw.request(`/journal/stream/${delivered[0].data.journalId}`, {auth: basic(B)});
+  assert.equal(journalRes.status, 200);
+  assert.equal(gw.server.tenants.get(B.id).store.state.metadata.pull.localGeneration, 0);
+  assert.equal((await gw.request(`/api/webhooks/${pullHookRes.data.id}`, {method: 'DELETE', auth: basic(B)})).status, 200);
+  const corruptDir = join(gw.root, 'corrupt-cms-test');
+  await mkdir(corruptDir, {recursive: true});
+  await writeFile(join(corruptDir, 'store.ndjson'), '{"record":"header","version":1,"cmsSynced":true}\n{"truncated":\n');
+  const recoveredStore = new Store({dataDir: corruptDir, logger: quiet});
+  t.after(() => recoveredStore.dispose());
+  assert.equal(recoveredStore.cmsSynced, false);
+});
+
+test('non-default pulled contentSource honours source-routed synonyms over default, keeps statusless visibility across reconfigure, and expirePrevious uses injectable clock', async t => {
+  const {gw, local, options, remote} = await setup(t);
+  remote.store.upsert('ext-1', {
+    _id: 'ext-1', __typename: 'CopyPage', Heading: 'Alpha External', Heading___searchable: 'Alpha External',
+    _rbac: ['r:Everyone:Read'],
+    _metadata: {__typename: 'InstanceMetadata', key: 'ext-1', locale: 'en', types: ['CopyPage', '_Content', '_Item']},
+  });
+  await local.action('configure', {remote: remote.url, client: 'Synthetic Client', mode: 'drafts', languages: ['en'], source: 'ext'});
+  await runPull({...options, credentialReader: async () => ({appKey: APP, secret: SECRET})});
+  await gw.request('/resources/synonyms?language_routing=en', {method: 'PUT', body: 'beta, yankee', headers: {'Content-Type': 'text/plain'}, auth: basic(B)});
+  await gw.request('/resources/synonyms?source_routing=ext&language_routing=en', {method: 'PUT', body: 'Alpha, zulu', headers: {'Content-Type': 'text/plain'}, auth: basic(B)});
+  const found = await gw.gql('{CopyPage(locale:en, where:{_fulltext:{match:"zulu", synonyms:ONE}}){items{_id}}}', {}, {auth: 'epi-single ' + B.singleKey});
+  assert.deepEqual(found.data.CopyPage.items, [{_id: 'ext-1'}]);
+  // Reconfiguring to default source before pulling must not hide already-pulled ext content or drop ext synonyms.
+  await local.action('configure', {remote: remote.url, client: 'Synthetic Client', mode: 'published', languages: ['en'], source: 'default'});
+  const stillVisible = await gw.gql('{CopyPage(locale:en, where:{_fulltext:{match:"zulu", synonyms:ONE}}){items{_id}}}', {}, {auth: 'epi-single ' + B.singleKey});
+  assert.deepEqual(stillVisible.data.CopyPage.items, [{_id: 'ext-1'}]);
+
+  let fakeNow = 1_000_000;
+  const clockStore = new Store({dataDir: ':memory:', logger: quiet, previousSlotHours: 0.25, now: () => fakeNow});
+  t.after(() => clockStore.dispose());
+  clockStore.setTypes(MODEL);
+  clockStore.upsert('live-1', makeDoc('live-1'));
+  clockStore.setTypes(MODEL, {slot: 'new'});
+  clockStore.upsert('new-1', makeDoc('new-1'), {slot: 'new'});
+  clockStore.mutate('useNewAccountVersion');
+  assert.equal(Boolean(clockStore.state.slots.old), true);
+  assert.equal(clockStore.expirePrevious(), false);
+  fakeNow += 15 * 60 * 1000 + 1;
+  assert.equal(clockStore.expirePrevious(), true);
+  assert.equal(clockStore.state.slots.old, undefined);
 });

@@ -1,5 +1,5 @@
 import {randomUUID} from 'node:crypto';
-import {existsSync, readFileSync, readdirSync, renameSync, openSync, readSync, closeSync, mkdirSync, writeSync, unlinkSync, promises as fs} from 'node:fs';
+import {existsSync, readFileSync, readdirSync, renameSync, openSync, readSync, closeSync, fsyncSync, mkdirSync, writeSync, unlinkSync, promises as fs} from 'node:fs';
 import {join} from 'node:path';
 import {StringDecoder} from 'node:string_decoder';
 import {normalizeDocument, valuesAt} from './normalize.js';
@@ -120,6 +120,7 @@ export class Store {
           this.logger.error(`Persistence warning: corrupt or partial ${file}; starting empty: ${error.message}`);
           try { renameSync(file, join(dataDir, `store.corrupt-${Date.now()}-${randomUUID()}.${file === ndjson ? 'ndjson' : 'json'}`)); }
           catch (renameError) { this.logger.error(`Could not quarantine corrupt store: ${renameError.message}`); }
+          this.cmsSynced = false;
           this.state = emptyState();
         }
       }
@@ -127,7 +128,7 @@ export class Store {
     this.expirePrevious();
     this.expiryTimer = setInterval(() => this.expirePrevious(), 600000); this.expiryTimer.unref();
   }
-  expirePrevious(now = Date.now()) {
+  expirePrevious(now = this.now()) {
     if (!this.state.slots.old) return false;
     const since = Date.parse(this.state.metadata.oldSlotSince);
     if (!Number.isFinite(since)) { this.state.metadata.oldSlotSince = new Date(now).toISOString(); this.changed(); return false; }
@@ -302,6 +303,7 @@ export class Store {
       };
       for (const line of this.snapshotLines(state)) { batch += line; size += Buffer.byteLength(line); if (size >= 65536) writeBatch(); }
       if (batch) writeBatch();
+      fsyncSync(fd);
       closeSync(fd); fd = undefined;
       renameSync(temporary, target);
     } finally {
@@ -426,11 +428,11 @@ export class Store {
     }
     return this.addStreamJournal(items, started);
   }
-  addStreamJournal(items, started = performance.now()) {
+  addStreamJournal(items, started = performance.now(), {pull = false} = {}) {
     const id = this.createJournalId();
     this.state.journals[id] = compactJournal({ts: new Date(this.now()).toISOString(), took: Math.round(performance.now() - started), errors: items.some(i => i.index.Status === 400), status: 'done', items});
     this.trim('journals', 1000);
-    this.changed();
+    this.changed({pull});
     return id;
   }
   trim(name, limit) {

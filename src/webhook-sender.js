@@ -82,7 +82,7 @@ export function documentsForUpdate(after, before) {
   return [after];
 }
 
-export function queueBulkChanges(store, changes) {
+export function queueBulkChanges(store, changes, {pull = false} = {}) {
   if (!changes.length || !store.state.webhooks.length) return;
   // Manage webhooks uses bulk.completed for multi-document changes. Give the callback a retrievable journal.
   const items = changes.map(([before, after]) => ({index: {
@@ -91,14 +91,14 @@ export function queueBulkChanges(store, changes) {
     _id: (after ?? before)._id,
     Result: after ? (before ? 'updated' : 'created') : 'deleted',
   }}));
-  const journalId = store.addStreamJournal(items);
+  const journalId = store.addStreamJournal(items, performance.now(), {pull});
   const documents = changes.flatMap(([before, after]) => documentsForUpdate(after, before));
   queueWebhooks(store, {subject: 'bulk', action: 'completed'}, {journalId}, documents);
 }
 
-export function queueSlotChanges(store, previous) {
-  const current = store.state.docs;
-  if (previous === current || !store.state.webhooks.length) return;
+export function prepareSlotChanges(targetStore, previous, {pull = false} = {}) {
+  const current = targetStore.state.docs;
+  if (previous === current || !targetStore.state.webhooks.length) return null;
   const changes = [];
   for (const id of new Set([...Object.keys(previous), ...Object.keys(current)])) {
     const prevRec = Object.hasOwn(previous, id) ? previous[id] : undefined;
@@ -110,5 +110,19 @@ export function queueSlotChanges(store, previous) {
       prevRec.normalized._deleted === currRec.normalized._deleted;
     if (!unchanged) changes.push([prevRec?.normalized, currRec?.normalized]);
   }
-  queueBulkChanges(store, changes);
+  if (!changes.length) return null;
+  const items = changes.map(([before, after]) => ({index: {
+    Status: before ? 200 : 201,
+    _index: 'default',
+    _id: (after ?? before)._id,
+    Result: after ? (before ? 'updated' : 'created') : 'deleted',
+  }}));
+  const journalId = targetStore.addStreamJournal(items, performance.now(), {pull});
+  const documents = changes.flatMap(([before, after]) => documentsForUpdate(after, before));
+  return liveStore => queueWebhooks(liveStore, {subject: 'bulk', action: 'completed'}, {journalId}, documents);
+}
+
+export function queueSlotChanges(store, previous, {pull = false} = {}) {
+  const emit = prepareSlotChanges(store, previous, {pull});
+  if (emit) emit(store);
 }

@@ -181,7 +181,7 @@ The Windows service keeps serving local data. Run the CLI as **your own Windows 
 
 ### Synthetic verification
 
-Run `node --test test/pull-mode.test.js`. The tests use an invented schema, content and credentials against an ephemeral **127.0.0.1 fake remote**, with an outbound guard. They cover all twelve proven-when cases, published/draft visibility, language and reference query parity, exact legal notice, credential/file/log scanning, mutation/write rejection, timeout/refusal/rate behaviour, checkpoint resume and cursor expiry, tenant isolation and deletion. The serving-during-pull test requires query **p95 below 250 ms** for its synthetic fixture. No real Optimizely account, credentials, captured traffic or Foundation deployment is used; this does not establish general real-service fidelity or production performance.
+Run `node --test test/pull-mode.test.js`. The tests use an invented schema, content and credentials against an ephemeral **127.0.0.1 fake remote**, with an outbound guard. They cover the full pull verification suite: published/draft visibility, language and reference query parity, exact legal notice, credential/file/log scanning, mutation/write rejection, timeout/refusal/rate behaviour, checkpoint resume and cursor expiry, tenant isolation and deletion. The serving-during-pull test requires query **p95 below 250 ms** for its synthetic fixture. No real Optimizely account, credentials, captured traffic or Foundation deployment is used; this does not establish general real-service fidelity or production performance.
 
 ## Configuration
 
