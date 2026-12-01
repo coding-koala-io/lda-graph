@@ -11,6 +11,7 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ### Fixed
 - Smooth rebuild slot swaps and reverts keep current documents, schemas and deletions from non-default sources (such as Local Assets `cmp`), and the README recommends `127.0.0.1` instead of `localhost` on Windows.
+- Stream journal and indexing job endpoints report `Completed` or `CompletedWithErrors` instead of leaving finished batches as `Processing`, including uppercase `Status` for CMS 12.
 
 ## [1.4.1] - 2026-11-20
 

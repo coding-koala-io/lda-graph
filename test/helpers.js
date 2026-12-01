@@ -48,7 +48,7 @@ export async function replaySynthetic(request, options = {}) {
       assert.match(response.data.journalId, /^[a-f0-9-]{36}$/);
       journalId = response.data.journalId;
       const journal = (await request('/journal/stream/' + journalId, options)).data;
-      assert.equal(journal.errors, false); assert.equal(journal.status, 'done');
+      assert.equal(journal.errors, false); assert.equal(journal.status, 'Completed');
       assert.deepEqual(journal.items.map(item => item.index.Result), fixture.results);
       assert.ok(journal.items.every(item => item.index.Status >= 200 && item.index.Status < 300));
     }

@@ -75,7 +75,7 @@ Content-Type: application/json
 {"id":"20000000-0000-4000-8000-000000000001","details":[{"id":"<journalId>","status":"Processing"}]}
 ```
 
-Registration returns HTTP 200 with `{}`. `GET /journal/indexing/{jobId}` returns the registered body. `GET /journal/indexing/{jobId}/status` returns:
+Registration returns HTTP 200 with `{}`. `GET /journal/indexing/{jobId}` returns the job with each `details[].status` set to `Completed` or `CompletedWithErrors` based on that journal's `errors` flag. Local Graph processes each stream batch before returning its ID, so the registration's `Processing` value is replaced on read, including for previously stored jobs. If a referenced journal is unavailable, job detail reports `Completed`, matching the job summary's success count. `GET /journal/indexing/{jobId}/status` returns:
 
 ```json
 {"id":"<jobId>","status":"Success","failingJournals":[],"error":null,"totalJournalIds":1,"succeededJournalIds":1,"failedJournalIds":0,"queuedJournalIds":0}
@@ -83,7 +83,7 @@ Registration returns HTTP 200 with `{}`. `GET /journal/indexing/{jobId}` returns
 
 The server returns `Error` when a referenced journal reports errors and `Success` otherwise. Failure counters and `failingJournals` identify unsuccessful journals. The client sends `Processing` when registering and polls until `Success` or `Error`; nonterminal status values require further polling. Unknown jobs return 404.
 
-`GET /journal/stream/{journalId}` returns `{ "took": 0, "errors": false, "status": "done", "items": [...] }`. Each item contains `index` with `Status`, `_id` and `Result`, including `created`, `updated`, `deleted`, `noop` or `not_found`; failed operations use error details and a failure status. The server also accepts the `stream/` prefix within a journal ID. Unknown journals return 404. Internal management timestamps and job bookkeeping are omitted from these wire responses. A tenant cannot retrieve another tenant's jobs or journals.
+`GET /journal/stream/{journalId}` returns `{ "took": 0, "errors": false, "status": "Completed", "items": [...] }`. A batch with `errors: true` returns `CompletedWithErrors`. Each item contains `index` with `Status`, `_id` and `Result`, including `created`, `updated`, `deleted`, `noop` or `not_found`; failed operations use error details and a failure status. The server also accepts the `stream/` prefix within a journal ID. Unknown journals return 404. Internal management timestamps and job bookkeeping are omitted from these wire responses. A tenant cannot retrieve another tenant's jobs or journals.
 
 A full synchronization normally sends the type model, indexes content versions and registers the resulting journals. Delta synchronization sends changes and deletion operations. Type or language changes can use a partial model update.
 
