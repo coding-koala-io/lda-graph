@@ -49,14 +49,15 @@ function coerceOutput(value, type) {
   try { return type.serialize(value); } catch { return INVALID; }
 }
 
-/** Build a valid schema or retain the last valid one. This boundary never throws. */
-export function buildSchema(model, store, {previous, logger = console, onMutation = () => {}} = {}) {
+/** Retain the last valid schema, or throw in strict transition preflight mode. */
+export function buildSchema(model, store, {previous, logger = console, onMutation = () => {}, strict = false} = {}) {
   try {
     const schema = constructSchema(effectiveModel(model), store, onMutation);
     const errors = validateSchema(schema);
     if (errors.length) throw new Error(errors.map(e => e.message).join('; '));
     return schema;
   } catch (error) {
+    if (strict) throw error;
     logger.error(`Schema rebuild rejected: ${error.message}`);
     return previous ?? constructSchema(effectiveModel(), store, onMutation);
   }
@@ -196,7 +197,7 @@ function constructSchema(model, store, onMutation) {
           }
           const resolveReference = id => {
             if (typeof id !== 'string') return null;
-            const docs = store.slot(context.slot).docs;
+            const docs = store.view(context.slot).docs;
             const record = Object.hasOwn(docs, id) ? docs[id] : null;
             return record && visibleRecord(record, context, store) ? record.normalized : null;
           };
@@ -334,9 +335,9 @@ function constructSchema(model, store, onMutation) {
   const mutationFields = {};
   for (const mutation of ['deployNewAccountVersion', 'useNewAccountVersion', 'useOldAccountVersion', 'abandonSlot']) mutationFields[mutation] = {
     type: GraphQLString, ...(mutation !== 'abandonSlot' ? {args: {languages: {type: new GraphQLList(GraphQLString)}}} : {}),
-    resolve: (_, args, context) => {
+    resolve: async (_, args, context) => {
       if (context.auth !== 'basic') throw new Error('Basic authentication is required for mutations');
-      const result = store.mutate(mutation); onMutation(); return result;
+      const result = await store.mutateDurably(mutation); onMutation(); return result;
     },
   };
   return new GraphQLSchema({query: new GraphQLObjectType({name: name('Query'), fields: queryFields}), mutation: new GraphQLObjectType({name: name('Mutation'), fields: mutationFields}), types: [...outputs.values(), ...fallback.values()]});

@@ -162,7 +162,7 @@ function overviewText(s) { return `${s.docs.toLocaleString('en-US')} live docume
 export function documentHtml(runtime, record, slot = 'live') {
   const doc = record.normalized; const key = doc._metadata?.key;
   const query = `{ _Content(where: { _metadata: { key: { eq: ${JSON.stringify(String(key ?? ''))} } } }, variation: {include: ALL}) { items { _id _metadata { key displayName locale status version } } total } }`;
-  const versions = Object.values(runtime.store.slot(slot).docs).filter(other => key && other.normalized._metadata?.key === key).map(other => {
+  const versions = Object.values(runtime.store.view(slot).docs).filter(other => key && other.normalized._metadata?.key === key).map(other => {
     const value = other.normalized; return [link(tenantPath(runtime.tenant.id) + '/documents/' + encodeURIComponent(value._id) + (slot === 'new' ? '?slot=new' : ''), value._id), e(value._metadata?.locale), badge(value._metadata?.status), e(value._metadata?.version)];
   });
   return page(doc._metadata?.displayName ?? doc._id, `<p>${link(tenantPath(runtime.tenant.id), 'Back to tenant')} · ${link('/graphiql?' + new URLSearchParams({tenant: runtime.tenant.id, query, ...(slot === 'new' ? {slot: 'new'} : {})}), 'Query in GraphiQL')}</p><h2>Raw document (as received)</h2>${pre(record.raw)}<h2>Normalized document</h2>${pre(doc)}<h2>Versions of the same key</h2>${table(['ID', 'Locale', 'Status', 'Version'], versions)}`);

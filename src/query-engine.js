@@ -336,7 +336,7 @@ export function visibleRecord(record, context, store) {
     const doc = record.normalized; const meta = doc._metadata ?? {};
     const privilegedRead = auth === 'basic' || auth === 'preview';
     const acl = Array.isArray(doc._rbac) && doc._rbac.every(r => typeof r === 'string') ? doc._rbac : [];
-    const published = (meta.status ?? doc.Status) === 'Published' || (meta.status == null && store && isAdditionalSourceDocument(doc, store.slot(context.slot).types));
+    const published = (meta.status ?? doc.Status) === 'Published' || (meta.status == null && store && isAdditionalSourceDocument(doc, store.view(context.slot).types));
     if (!privilegedRead && (!published || !acl.includes('r:Everyone:Read') || doc._deleted)) return false;
     if (privilegedRead && doc._deleted && headers['cg-include-deleted'] !== 'true') return false;
     if (auth === 'preview' || (auth === 'basic' && (headers['cg-roles'] != null || headers['cg-username'] != null))) {
@@ -369,7 +369,7 @@ export function evaluateQuery(store, type, args, context) {
   const locales = args.locale ? list(args.locale).map(v => v.replaceAll('_', '-').toLowerCase()) : [];
   const terms = queryTerms(args.where);
   let records = [];
-  const docs = store.slot(slot).docs;
+  const docs = store.view(slot).docs;
   const predicate = compileWhere(args.where);
   for (const id of candidatesFor(docs, type, args, record => warnBadRecord(store, record, new Error('Invalid normalized record')))) {
     const record = docs[id];

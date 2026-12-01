@@ -9,6 +9,9 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 ### Added
 - Optional, Windows-user pull command to copy published Graph content with a single key, or indexed drafts with the developer's own AppKey and Secret. Includes read-only request enforcement, atomic staging/resume, local-edit protection, provenance, deletion and synthetic offline tests.
 
+### Fixed
+- Smooth rebuild slot swaps and reverts keep current documents, schemas and deletions from non-default sources (such as Local Assets `cmp`), and the README recommends `127.0.0.1` instead of `localhost` on Windows.
+
 ## [1.4.1] - 2026-11-20
 
 ### Fixed

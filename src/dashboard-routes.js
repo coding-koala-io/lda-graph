@@ -37,7 +37,7 @@ export async function handleDashboard({path, method, url, text, headers, registr
     if (route === '/docs') return send(200, documents(runtime, url.searchParams, slot));
     if (route.startsWith('/docs/') || route.startsWith('/documents/')) {
       const id = decodeURIComponent(route.slice(route.startsWith('/docs/') ? 6 : 11));
-      const record = ownValue(store.slot(slot).docs, id);
+      const record = ownValue(store.view(slot).docs, id);
       if (!record) return send(404, {message: 'Document not found'});
       return route.startsWith('/documents/') ? html(documentHtml(runtime, record, slot)) : send(200, {raw: record.raw, normalized: record.normalized});
     }

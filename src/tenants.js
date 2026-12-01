@@ -189,10 +189,11 @@ export class TenantRegistry {
       const size = folder === ':memory:' ? 0 : ['store.ndjson', 'store.json'].reduce((sum, file) => sum + (existsSync(join(folder, file)) ? statSync(join(folder, file)).size : 0), 0);
       this.logger.log(`[${id}] loading store (${(size / 1048576).toFixed(1)} MB)…`);
       runtime.store = this.legacy && id === 'default' && this.config.store ? this.config.store : new Store({dataDir: folder, logger: this.logger, tenant: id, previousSlotHours: this.config.previousSlotHours, now: this.config.now, createJournalId: this.config.createJournalId});
+      runtime.store.validateTransition = state => buildSchema(mergeSourceModels(state.types), runtime.store, {strict: true});
       runtime.rebuild = () => {
         const conflicts = new Set();
         for (const slot of ['live', 'new']) {
-          const model = mergeSourceModels(runtime.store.slot(slot).types, (source, name) => conflicts.add(`${source}:${name}`));
+          const model = mergeSourceModels(runtime.store.view(slot).types, (source, name) => conflicts.add(`${source}:${name}`), {allowExternalOnly: slot === 'new' && !!runtime.store.state.slots.new});
           runtime.schemas[slot] = buildSchema(model, runtime.store, {previous: runtime.schemas[slot], logger: this.logger, onMutation: runtime.rebuild});
         }
         if (conflicts.size) (this.logger.warn ?? this.logger.error).call(this.logger, `Source type name clash; keeping the first definition (default takes precedence): ${[...conflicts].join(', ')}`);

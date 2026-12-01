@@ -1,10 +1,19 @@
 import {randomUUID} from 'node:crypto';
 import {parseJson} from './http-utils.js';
 import {extractText} from './extract.js';
-import {documentHasType} from './content-sources.js';
 const ownValue = (object, key) => Object.hasOwn(object, key) ? object[key] : undefined;
-const wireJob = ({ts, ogJobId, ...job}) => job;
-const wireJournal = ({ts, ...journal}) => journal;
+const journalStatus = journal => journal?.errors ? 'CompletedWithErrors' : 'Completed';
+function wireJob({ts, ogJobId, ...job}, store) {
+  if (Array.isArray(job.details)) {
+    job.details = job.details.map(detail => {
+      if (typeof detail?.id !== 'string') return detail;
+      const status = journalStatus(store.journal(detail.id));
+      return Object.hasOwn(detail, 'Status') ? {...detail, Status: status, status} : {...detail, status};
+    });
+  }
+  return job;
+}
+const wireJournal = ({ts, ...journal}) => ({...journal, status: journalStatus(journal)});
 
 function keyedTypes(types) {
   if (!Array.isArray(types)) return types;
@@ -18,12 +27,12 @@ function keyedTypes(types) {
 export async function handleProtocol({path, method, url, text, bytes, headers, store, rebuild, slot, source, send, diagnostic}) {
   if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
     if (store.state.metadata.pull) return send(409, {message: `This is a pulled tenant. Keep CMS synchronization on ${store.state.metadata.pull.normalTenant}; use that tenant's local keys.`});
-    store.cmsSynced = true;
+    if (path !== '/clientlog' && path !== '/extract') store.cmsSynced = true;
   }
   const cms12Types = path === '/contenttype' && method === 'POST';
   if (path === '/api/content/v3/types' || cms12Types) {
     if (method === 'GET') {
-      const model = ownValue(store.slot(slot).types, source);
+      const model = ownValue(store.view(slot).types, source);
       return send(model ? 200 : 404, model ?? {message: 'Types not found'});
     }
     if (['PUT', 'POST'].includes(method)) {
@@ -38,22 +47,16 @@ export async function handleProtocol({path, method, url, text, bytes, headers, s
   }
   if (path === '/api/content/v3/sources') {
     if (method === 'GET') {
-      const sources = Object.keys(store.slot(slot).types).map(id => ({id, label: id, description: ''}));
+      const sources = Object.keys(store.view(slot).types).map(id => ({id, label: id, description: ''}));
       if (!url.searchParams.has('id')) return send(200, sources);
       const found = sources.find(s => s.id === source); return send(found ? 200 : 404, found ?? {message: 'Source not found'});
     }
     if (method === 'DELETE') {
-      const target = store.slot(slot, true);
-      const names = new Set(Object.keys(ownValue(target.types, source)?.contentTypes ?? {}));
-      delete target.types[source];
-      if (url.searchParams.get('mode') === 'reset') {
-        if (source === 'default') { target.docs = {}; delete store.state.slots.old; delete store.state.metadata.oldSlotSince; }
-        else for (const [id, record] of Object.entries(target.docs)) if (documentHasType(record.normalized, names)) store.delete(id, {slot});
-      }
-      store.changed(); rebuild(); return send(200, {});
+      store.resetSource(source, {slot, reset: url.searchParams.get('mode') === 'reset'});
+      rebuild(); return send(200, {});
     }
   }
-  if (method === 'DELETE' && path === '/api/content/v2/data') { store.slot(slot, true).docs = {}; delete store.state.slots.old; delete store.state.metadata.oldSlotSince; store.changed(); return send(200, {}); }
+  if (method === 'DELETE' && path === '/api/content/v2/data') { const target = store.slot(slot, true); target.docs = {}; target.tombstones = {}; target.owners = {}; if (slot === 'live') { delete store.state.slots.old; delete store.state.metadata.oldSlotSince; } store.changed(); return send(200, {}); }
   if (method === 'POST' && path === '/_stream') {
     const journalId = store.stream(text, slot); const journal = store.state.journals[journalId]; diagnostic.ops = journal.itemCount ?? journal.items.length; diagnostic.journal = journalId;
     return send(200, {journalId});
@@ -67,12 +70,12 @@ export async function handleProtocol({path, method, url, text, bytes, headers, s
     const status = path.endsWith('/status');
     const id = decodeURIComponent(path.slice('/journal/indexing/'.length).replace(/\/status$/, ''));
     const job = ownValue(store.state.jobs, id);
-    const result = status ? store.jobStatus(id) : job && wireJob(job);
+    const result = status ? store.jobStatus(id) : job && wireJob(job, store);
     return send(result ? 200 : 404, result ?? {message: 'Job not found'});
   }
   if (method === 'GET' && path.startsWith('/journal/stream/')) {
-    const id = decodeURIComponent(path.slice('/journal/stream/'.length)).replace(/^stream\//, '');
-    const journal = ownValue(store.state.journals, id);
+    const id = decodeURIComponent(path.slice('/journal/stream/'.length));
+    const journal = store.journal(id);
     const result = journal && wireJournal(journal); return send(result ? 200 : 404, result ?? {message: 'Journal not found'});
   }
   if (method === 'DELETE' && path === '/account') {
