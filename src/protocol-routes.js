@@ -51,6 +51,23 @@ function keyedTypes(types) {
 /** CMS push API, operating only on the already-routed tenant. */
 export async function handleProtocol({path, method, url, text, bytes, headers, store, rebuild, slot, source, send, diagnostic}) {
   if (handleSearchResources({path, method, url, text, store, send})) return true;
+  if (method === 'POST' && path === '/extract') {
+    const {text: extracted} = await extractText(bytes);
+    return send(200, {type: 'text/plain', language: '', text: extracted});
+  }
+  if (method === 'POST' && path === '/clientlog') return send(204, null);
+  if (path === '/api/webhooks') {
+    if (method === 'GET') return send(200, store.state.webhooks);
+    if (method === 'POST') {
+      const body = parseJson(text);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) return send(400, {message: 'Webhook must be an object'});
+      const webhook = {...body, id: randomUUID()}; store.state.webhooks.push(webhook); store.changed({pull: Boolean(store.state.metadata.pull)}); return send(200, webhook);
+    }
+  }
+  if (method === 'DELETE' && path.startsWith('/api/webhooks/')) {
+    const id = decodeURIComponent(path.slice('/api/webhooks/'.length));
+    store.state.webhooks = store.state.webhooks.filter(w => w.id !== id); store.changed({pull: Boolean(store.state.metadata.pull)}); return send(200, {});
+  }
   if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) && store.state.metadata.pull) {
     return send(409, {message: `This is a pulled tenant. Keep CMS synchronization on ${store.state.metadata.pull.normalTenant}; use that tenant's local keys.`});
   }
@@ -130,23 +147,6 @@ export async function handleProtocol({path, method, url, text, bytes, headers, s
     const locale = (url.searchParams.get('language_routing') ?? '').toLowerCase();
     deleteMatchingDocuments(store, slot, doc => (doc._metadata?.locale ?? '').toLowerCase() === locale);
     return send(200, {});
-  }
-  if (method === 'POST' && path === '/extract') {
-    const {text: extracted} = await extractText(bytes);
-    return send(200, {type: 'text/plain', language: '', text: extracted});
-  }
-  if (method === 'POST' && path === '/clientlog') return send(204, null);
-  if (path === '/api/webhooks') {
-    if (method === 'GET') return send(200, store.state.webhooks);
-    if (method === 'POST') {
-      const body = parseJson(text);
-      if (!body || typeof body !== 'object' || Array.isArray(body)) return send(400, {message: 'Webhook must be an object'});
-      const webhook = {...body, id: randomUUID()}; store.state.webhooks.push(webhook); store.changed(); return send(200, webhook);
-    }
-  }
-  if (method === 'DELETE' && path.startsWith('/api/webhooks/')) {
-    const id = decodeURIComponent(path.slice('/api/webhooks/'.length));
-    store.state.webhooks = store.state.webhooks.filter(w => w.id !== id); store.changed(); return send(200, {});
   }
   return false;
 }

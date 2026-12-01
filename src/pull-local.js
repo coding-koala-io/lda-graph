@@ -5,6 +5,7 @@ import {Store} from './store.js';
 import {buildSchema} from './schema.js';
 import {validateSchema} from 'graphql';
 import {PullError, remoteOrigin, noticeFor} from './pull-policy.js';
+import {prepareSlotChanges} from './webhook-sender.js';
 
 function fingerprint(store) {
   if (store.fingerprintRevision === store.revision && store.cachedFingerprint) return store.cachedFingerprint;
@@ -231,19 +232,52 @@ async function perform(runtime, action, values) {
       if (errors.length || validateSchema(candidate).length) fail('Copied definitions cannot build a valid local schema. Last good local copy kept.');
       const last = {source: config.remote, client: config.client, contentSource: config.source, mode: config.mode, languages: config.languages, time: new Date().toISOString(), count: Object.keys(stage.docs).length, result: 'success', report: stage.report ?? {unresolvedLinks: []}};
       const {report, ...summary} = last;
-      const preserved = store.copyMetadata();
-      delete preserved.pull; delete preserved.liveTypesUpdated; delete preserved.liveTypesMethod; delete preserved.newTypesUpdated; delete preserved.newTypesMethod; delete preserved.oldSlotSince;
-      next.state.webhooks = [...store.state.webhooks];
-      next.state.metadata = {...next.state.metadata, ...preserved,
-        pull: {...config, last, localGeneration: 0, lastGeneration: 0, history: [...config.history, summary].slice(-50)},
+      const baseMetadata = {...next.state.metadata};
+      const lastFingerprint = fingerprint(next);
+      const previousDocs = store.state.docs;
+      const syncTenantSettings = () => {
+        const currentConfig = store.state.metadata.pull;
+        const preserved = store.copyMetadata();
+        delete preserved.pull; delete preserved.liveTypesUpdated; delete preserved.liveTypesMethod; delete preserved.newTypesUpdated; delete preserved.newTypesMethod; delete preserved.oldSlotSince;
+        next.state.webhooks = [...store.state.webhooks];
+        next.state.metadata = {...baseMetadata, ...preserved,
+          pull: {...currentConfig, last, localGeneration: 0, lastGeneration: 0, lastFingerprint, history: [...currentConfig.history, summary].slice(-50)},
+        };
+        next.changed({pull: true});
       };
-      next.state.metadata.pull.lastFingerprint = fingerprint(next);
-      await next.flush(); await store.flush({onlyIfChanged: true}); unchanged();
+      await store.flush({onlyIfChanged: true});
+      let syncedRevision = -1;
+      let emitPullWebhooks = null;
+      let journalPrepared = false;
+      for (let pass = 0; pass < 2 && store.revision !== syncedRevision; pass++) {
+        if (!active(runtime) || values.lease !== runtime.pullLease.id) fail('Pull lease expired or does not belong to this process. Resume the pull.');
+        unchanged();
+        syncedRevision = store.revision;
+        syncTenantSettings();
+        if (!journalPrepared && next.state.webhooks.length) {
+          emitPullWebhooks = prepareSlotChanges(next, previousDocs, {pull: true});
+          journalPrepared = true;
+        }
+        await next.flush();
+      }
+      if (!active(runtime) || values.lease !== runtime.pullLease.id) fail('Pull lease expired or does not belong to this process. Resume the pull.');
+      unchanged();
+      const unsavedLateSettings = store.revision !== syncedRevision;
+      if (unsavedLateSettings) {
+        syncTenantSettings();
+        if (!journalPrepared && next.state.webhooks.length) {
+          emitPullWebhooks = prepareSlotChanges(next, previousDocs, {pull: true});
+          journalPrepared = true;
+        }
+      }
       // Atomic disk promotion followed synchronously by the in-memory swap. Serving never sees staging.
       if (store.dataDir !== ':memory:') renameSync(join(nextDir, 'store.ndjson'), join(store.dataDir, 'store.ndjson'));
-      store.state = next.state; store.cmsSynced = false; store.revision++; store.savedRevision = store.revision;
+      store.state = next.state; store.cmsSynced = false; store.revision++;
+      if (unsavedLateSettings) store.changed({pull: true});
+      else store.savedRevision = store.revision;
       promoted = true;
       runtime.rebuild(); runtime.pullLease = null;
+      if (emitPullWebhooks) emitPullWebhooks(store);
       await removeStage(runtime).catch(() => store.logger.error('Pull committed; stale checkpoint cleanup failed. Delete pulled data when finished.'));
       return last;
     } finally {

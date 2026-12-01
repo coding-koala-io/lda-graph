@@ -200,9 +200,20 @@ function compileSearch(expected, op) {
 
 const EMPTY_LOOKUP = {exact: new Map(), text: new Map()};
 const synonymFileCaches = new WeakMap();
+const mergedSynonymObjects = new WeakMap();
+
+function mergeSynonymFiles(fallbackFiles, primaryFiles) {
+  if (!primaryFiles) return fallbackFiles;
+  if (!fallbackFiles) return primaryFiles;
+  let byPrimary = mergedSynonymObjects.get(fallbackFiles);
+  if (!byPrimary) { byPrimary = new WeakMap(); mergedSynonymObjects.set(fallbackFiles, byPrimary); }
+  let merged = byPrimary.get(primaryFiles);
+  if (!merged) { merged = {...fallbackFiles, ...primaryFiles}; byPrimary.set(primaryFiles, merged); }
+  return merged;
+}
 
 // Synonyms documents locale-specific slots and independent comma-separated lines.
-function synonymLookup(defaultFiles, sourceFiles, models) {
+function synonymLookup(defaultFiles, sourceFiles, models, pulledSource) {
   if (![defaultFiles, ...Object.values(sourceFiles ?? {})].some(files => Object.keys(files ?? {}).length)) return undefined;
   const sourcesByType = new Map();
   // The merged schema gives the first definition of a content type ownership.
@@ -211,12 +222,16 @@ function synonymLookup(defaultFiles, sourceFiles, models) {
       if (!sourcesByType.has(type)) sourcesByType.set(type, source);
     }
   }
+  const pulledExtra = pulledSource && pulledSource !== 'default' && Object.hasOwn(sourceFiles ?? {}, pulledSource) ? sourceFiles[pulledSource] : undefined;
+  const defaultWithPulled = mergeSynonymFiles(defaultFiles, pulledExtra);
   return (record, slots) => {
     const doc = record?.normalized;
     const locale = searchLocale(doc?._metadata?.locale);
     const type = [doc?.__typename, ...(doc?._metadata?.types ?? [])].find(name => sourcesByType.has(name));
     const source = sourcesByType.get(type) ?? 'default';
-    const files = source === 'default' ? defaultFiles : Object.hasOwn(sourceFiles ?? {}, source) ? sourceFiles[source] : undefined;
+    const files = source === 'default'
+      ? defaultWithPulled
+      : Object.hasOwn(sourceFiles ?? {}, source) ? sourceFiles[source] : undefined;
     if (!files) return EMPTY_LOOKUP;
     let cache = synonymFileCaches.get(files);
     if (!cache) { cache = new Map(); synonymFileCaches.set(files, cache); }
@@ -255,37 +270,48 @@ const DIRECT_MATCH = 2;
 const mergeAndRank = (current, next) => !next ? current : !current ? next : Math.min(current, next);
 const matchScore = (score, synonymRank) => synonymRank ? {match: true, score, synonymRank} : {match: true, score};
 
-function containsSynonyms(text, expected, direct) {
+function segmentSynonymWords(textMap, expected) {
   const words = tokens(expected);
-  const phrase = ` ${words.join(' ')} `;
-  const parts = [];
+  const segments = [];
   let expanded = false;
   let replacement = false;
   for (let start = 0; start < words.length;) {
     let end = words.length;
-    while (end > start && !text.has(words.slice(start, end).join(' '))) end--;
+    while (end > start && !textMap.has(words.slice(start, end).join(' '))) end--;
     if (end === start) {
-      parts.push(escapeRegex(words[start++]));
+      segments.push({source: words[start++], expanded: false, replace: false, targets: []});
       continue;
     }
     const source = words.slice(start, end).join(' ');
-    const {targets, replace} = text.get(source);
-    const alternatives = [...targets].map(target => tokens(target).join(' ')).filter(Boolean);
-    if (!replace) alternatives.push(source);
-    parts.push(`(?:${alternatives.map(escapeRegex).join('|')})`);
+    const {targets, replace} = textMap.get(source);
+    segments.push({source, expanded: true, replace, targets: [...targets]});
     expanded = true;
     replacement ||= replace;
     start = end;
   }
+  return {words, segments, expanded, replacement};
+}
+
+function segmentRegexParts(segments) {
+  return segments.map(seg => {
+    if (!seg.expanded) return escapeRegex(seg.source);
+    const alternatives = seg.targets.map(target => tokens(target).join(' ')).filter(Boolean);
+    if (!seg.replace) alternatives.push(seg.source);
+    return alternatives.length ? `(?:${alternatives.map(escapeRegex).join('|')})` : escapeRegex(seg.source);
+  });
+}
+
+function containsSynonyms(text, expected, direct) {
+  const {words, segments, expanded, replacement} = segmentSynonymWords(text, expected);
   if (!expanded) return direct;
-  const pattern = new RegExp(`(?:^| )${parts.join(' ')}(?: |$)`, 'u');
-  return (value, words) => {
-    const haystack = words().join(' ');
+  const phrase = ` ${words.join(' ')} `;
+  const pattern = new RegExp(`(?:^| )${segmentRegexParts(segments).join(' ')}(?: |$)`, 'u');
+  return (value, wordsFn) => {
+    const haystack = wordsFn().join(' ');
     if (!replacement && ` ${haystack} `.includes(phrase)) return matchScore(1, DIRECT_MATCH);
     // Asking for synonyms only adds results: a plain contains match (part of a longer word) still matches directly.
-    if (!replacement) { const plain = direct(value, words); if (plain.match) return plain; }
-    const match = pattern.test(haystack);
-    return match ? matchScore(0.5, SYNONYM_MATCH) : {match: false, score: 0};
+    if (!replacement) { const plain = direct(value, wordsFn); if (plain.match) return plain; }
+    return pattern.test(haystack) ? matchScore(0.5, SYNONYM_MATCH) : {match: false, score: 0};
   };
 }
 
@@ -307,14 +333,45 @@ function withSynonyms(lookup, op, expected, direct) {
     return result.match ? matchScore(result.score, DIRECT_MATCH) : result;
   };
   if (op === 'contains') return containsSynonyms(lookup.text, expected, rankedDirect);
-  const entry = lookup.text.get(tokens(expected).join(' '));
-  if (!entry) return rankedDirect;
-  const alternatives = [...entry.targets].map(term => compileSearch(term, op));
-  return (value, words) => {
-    const original = entry.replace ? null : rankedDirect(value, words);
-    if (original?.match) return original;
-    const match = alternatives.some(score => score(words()) > 0);
-    return match ? matchScore(0.5, SYNONYM_MATCH) : {match: false, score: 0};
+  if (op === 'wildcard') {
+    const entry = lookup.text.get(tokens(expected).join(' '));
+    if (!entry) return rankedDirect;
+    const alternatives = [...entry.targets].map(term => compileSearch(term, op));
+    return (value, words) => {
+      const original = entry.replace ? null : rankedDirect(value, words);
+      if (original?.match) return original;
+      return alternatives.some(score => score(words()) > 0) ? matchScore(0.5, SYNONYM_MATCH) : {match: false, score: 0};
+    };
+  }
+  const {segments, expanded, replacement} = segmentSynonymWords(lookup.text, expected);
+  if (!expanded) return rankedDirect;
+  if (op === 'phrase') {
+    const pattern = new RegExp(`(?:^| )${segmentRegexParts(segments).join(' ')}(?: |$)`, 'u');
+    return (value, wordsFn) => {
+      if (value == null) return {match: false, score: 0};
+      const original = replacement ? null : rankedDirect(value, wordsFn);
+      if (original?.match) return original;
+      return pattern.test(wordsFn().join(' ')) ? matchScore(0.5, SYNONYM_MATCH) : {match: false, score: 0};
+    };
+  }
+  const directTerms = segments.filter(seg => !seg.replace).map(seg => seg.source).join(' ');
+  const directScorer = replacement ? (directTerms ? compileSearch(directTerms, op) : null) : null;
+  const expandedSegments = segments
+    .filter(seg => seg.expanded)
+    .map(seg => seg.targets.map(term => compileSearch(term, op)));
+  return (value, wordsFn) => {
+    if (op !== 'match' && value == null) return {match: false, score: 0};
+    if (!replacement) {
+      const original = rankedDirect(value, wordsFn);
+      if (original.match) return original;
+    } else if (directScorer) {
+      const wList = wordsFn();
+      const directHits = directScorer(wList);
+      if (directHits > 0) return matchScore(directHits, DIRECT_MATCH);
+    }
+    const wList = wordsFn();
+    const synHits = expandedSegments.filter(alts => alts.some(score => score(wList) > 0)).length;
+    return synHits > 0 ? matchScore(0.5 * synHits, SYNONYM_MATCH) : {match: false, score: 0};
   };
 }
 
@@ -508,7 +565,7 @@ export function visibleRecord(record, context, store) {
     const doc = record.normalized; const meta = doc._metadata ?? {};
     const privilegedRead = auth === 'basic' || auth === 'preview';
     const acl = Array.isArray(doc._rbac) && doc._rbac.every(r => typeof r === 'string') ? doc._rbac : [];
-    const published = documentStatus(doc) === 'Published' || (meta.status == null && store && isAdditionalSourceDocument(doc, store.view(context.slot).types));
+    const published = documentStatus(doc) === 'Published' || (meta.status == null && store && (isAdditionalSourceDocument(doc, store.view(context.slot).types) || Boolean(store.state.metadata.pull?.last?.contentSource && store.state.metadata.pull.last.contentSource !== 'default')));
     if (!privilegedRead && (!published || !acl.includes('r:Everyone:Read') || doc._deleted)) return false;
     if (privilegedRead && doc._deleted && headers['cg-include-deleted'] !== 'true') return false;
     if (auth === 'preview' || (auth === 'basic' && (headers['cg-roles'] != null || headers['cg-username'] != null))) {
@@ -567,8 +624,8 @@ export function evaluateQuery(store, type, args, context) {
   const terms = queryTerms(args.where);
   let records = [];
   const {docs, types} = store.view(slot);
-  const {synonyms, sourceSynonyms, pinnedCollections} = store.state.metadata;
-  const synonymsFor = synonymLookup(synonyms, sourceSynonyms, types);
+  const {synonyms, sourceSynonyms, pinnedCollections, pull} = store.state.metadata;
+  const synonymsFor = synonymLookup(synonyms, sourceSynonyms, types, pull?.last?.contentSource);
   const predicate = compileWhere(args.where, '', synonymsFor);
   const pins = pinnedTargets(pinnedCollections, args.pinned, locales);
   // Pinned results merges promoted content with the organic matches.
