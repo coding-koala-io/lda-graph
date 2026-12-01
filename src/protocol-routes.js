@@ -50,10 +50,10 @@ function keyedTypes(types) {
 
 /** CMS push API, operating only on the already-routed tenant. */
 export async function handleProtocol({path, method, url, text, bytes, headers, store, rebuild, slot, source, send, diagnostic}) {
+  if (handleSearchResources({path, method, url, text, store, send})) return true;
   if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) && store.state.metadata.pull) {
     return send(409, {message: `This is a pulled tenant. Keep CMS synchronization on ${store.state.metadata.pull.normalTenant}; use that tenant's local keys.`});
   }
-  if (handleSearchResources({path, method, url, text, store, send})) return true;
   const cms12Types = path === '/contenttype' && method === 'POST';
   if (path === '/api/content/v3/types' || cms12Types) {
     if (method === 'GET') {

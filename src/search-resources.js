@@ -41,11 +41,16 @@ function handleSynonyms({method, url, text, store, send}) {
       const next = {...files, [key]: text};
       if (source === 'default') metadata.synonyms = next;
       else metadata.sourceSynonyms = {...sourceFiles, [source]: next};
-    } else if (method === 'PUT' || params.has('synonym_slot')) {
+    } else if (method === 'PUT') {
       updateSource(source, file => file !== key);
     } else {
-      // Delete synonyms filters by source and language when supplied.
-      const keep = file => params.has('language_routing') && file.slice(0, file.lastIndexOf(':')) !== locale;
+      // Delete synonyms filters by source, language and slot when supplied.
+      const hasLang = params.has('language_routing');
+      const hasSlot = params.has('synonym_slot');
+      const keep = file => {
+        const sep = file.lastIndexOf(':');
+        return (hasLang && file.slice(0, sep) !== locale) || (hasSlot && file.slice(sep + 1) !== slot);
+      };
       if (params.has('source_routing')) updateSource(source, keep);
       else {
         updateSource('default', keep);
@@ -53,7 +58,7 @@ function handleSynonyms({method, url, text, store, send}) {
         if (Object.keys(updated).length) metadata.sourceSynonyms = updated; else delete metadata.sourceSynonyms;
       }
     }
-    store.changed();
+    store.changed({pull: Boolean(metadata.pull)});
     return send(204, null);
   }
   return false;
@@ -91,7 +96,7 @@ function handleCollections({method, url, text, store, send}, collections, collec
     // Pinned results requires clearing a collection's items before deleting it.
     if (collection.items.length) return send(409, {message: 'Clear the pinned items first'});
     collections.splice(collections.indexOf(collection), 1);
-    store.changed();
+    store.changed({pull: Boolean(store.state.metadata.pull)});
     return send(204, null);
   }
   if (method !== (collection ? 'PUT' : 'POST')) return false;
@@ -104,7 +109,7 @@ function handleCollections({method, url, text, store, send}, collections, collec
   const value = collection ?? {id: randomUUID(), items: [], createdAt: now};
   Object.assign(value, {title, key, isActive, updatedAt: now});
   if (!collection) collections.push(value);
-  store.changed();
+  store.changed({pull: Boolean(store.state.metadata.pull)});
   return send(200, collectionResult(value));
 }
 
@@ -124,7 +129,7 @@ function handleItems({method, url, text, store, send}, collection, item) {
   if (method === 'DELETE') {
     if (item) collection.items.splice(collection.items.indexOf(item), 1);
     else collection.items = [];
-    store.changed();
+    store.changed({pull: Boolean(store.state.metadata.pull)});
     return send(204, null);
   }
   if (method !== (item ? 'PUT' : 'POST')) return false;
@@ -147,7 +152,7 @@ function handleItems({method, url, text, store, send}, collection, item) {
   const value = item ?? {id: randomUUID(), collectionId: collection.id, createdAt: now};
   Object.assign(value, {phrases, targetKey, language, priority, isActive, updatedAt: now});
   if (!item) collection.items.push(value);
-  store.changed();
+  store.changed({pull: Boolean(store.state.metadata.pull)});
   return send(200, value);
 }
 

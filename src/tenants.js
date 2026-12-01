@@ -175,6 +175,10 @@ export class TenantRegistry {
     for (const entry of entries) { const runtime = this.runtimes.get(entry.id); if (runtime) runtime.tenant = entry; }
     this.migrateDefault();
   }
+  attachTransitionValidator(store) {
+    store.validateTransition = state => buildSchema(mergeSourceModels(state.types), store, {strict: true});
+    return store;
+  }
   find(id) { return this.entries.find(entry => entry.id === id); }
   get(id, load = true) {
     const tenant = this.find(id); if (!tenant) return null;
@@ -188,8 +192,7 @@ export class TenantRegistry {
       const folder = this.folder(this.config.dataDir, id);
       const size = folder === ':memory:' ? 0 : ['store.ndjson', 'store.json'].reduce((sum, file) => sum + (existsSync(join(folder, file)) ? statSync(join(folder, file)).size : 0), 0);
       this.logger.log(`[${id}] loading store (${(size / 1048576).toFixed(1)} MB)…`);
-      runtime.store = this.legacy && id === 'default' && this.config.store ? this.config.store : new Store({dataDir: folder, logger: this.logger, tenant: id, previousSlotHours: this.config.previousSlotHours, now: this.config.now, createJournalId: this.config.createJournalId});
-      runtime.store.validateTransition = state => buildSchema(mergeSourceModels(state.types), runtime.store, {strict: true});
+      runtime.store = this.attachTransitionValidator(this.legacy && id === 'default' && this.config.store ? this.config.store : new Store({dataDir: folder, logger: this.logger, tenant: id, previousSlotHours: this.config.previousSlotHours, now: this.config.now, createJournalId: this.config.createJournalId}));
       runtime.rebuild = () => {
         const conflicts = new Set();
         for (const slot of ['live', 'new']) {
@@ -276,8 +279,7 @@ export class TenantRegistry {
       if (oldFiles.length) { await fs.mkdir(backup); for (const name of oldFiles) await fs.rename(join(target, name), join(backup, name)); }
       for (const name of files) await fs.rename(join(this.config.dataDir, name), join(target, name));
       runtime.store.dispose();
-      runtime.store = new Store({dataDir: target, logger: this.logger, tenant: id, previousSlotHours: this.config.previousSlotHours, now: this.config.now, createJournalId: this.config.createJournalId});
-      runtime.store.validateTransition = nextState => buildSchema(mergeSourceModels(nextState.types), runtime.store, {strict: true});
+      runtime.store = this.attachTransitionValidator(new Store({dataDir: target, logger: this.logger, tenant: id, previousSlotHours: this.config.previousSlotHours, now: this.config.now, createJournalId: this.config.createJournalId}));
       runtime.rebuild();
     } finally { runtime.busy = false; }
   }

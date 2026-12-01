@@ -123,13 +123,13 @@ Search settings belong to the tenant and apply to both the live and pending cont
 
 ## Slots and smooth rebuild
 
-Slot mutations use Basic authentication through `/content/v2?cache=false` and return `{ "data": { "<mutation>": "Done" } }` on success. Language arguments are accepted; promotion swaps the whole pending slot.
+Slot mutations use Basic authentication through `/content/v2?cache=false` and return `{ "data": { "<mutation>": "Done" } }` on success. Language arguments are accepted; promotion swaps the CMS (`default`) partition while retaining current models, documents and tombstones from additional sources.
 
 | Mutation | Behavior |
 | --- | --- |
 | `deployNewAccountVersion` | Creates a fresh empty pending slot and retains any previous snapshot. |
-| `useNewAccountVersion` | Promotes pending types, documents and tombstones to live; saves former live state as previous, replacing an earlier snapshot. |
-| `useOldAccountVersion` | Restores previous live state and removes previous and pending slots. Without previous state, only discards pending. |
+| `useNewAccountVersion` | Promotes pending CMS (`default`) types, documents and tombstones to live while keeping current non-default sources; saves former live CMS state as previous, replacing an earlier snapshot. |
+| `useOldAccountVersion` | Restores previous live CMS (`default`) state while keeping current non-default sources, and removes previous and pending slots. Without previous state, only discards pending. |
 | `abandonSlot` | Discards pending and retains previous state for a later revert. |
 
 `cg-deploy-new: true` directs type and content pushes to pending. A stream action's `version: "new"` also selects pending. Queries select pending with `cg-query-new: true` or compatibility header `cg-use-new: true`; true values are case-insensitive. Queries otherwise use live. An absent pending slot is empty. The previous slot persists across restarts and is available for revert, with no query schema of its own.

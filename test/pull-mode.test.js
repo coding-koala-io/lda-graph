@@ -558,3 +558,27 @@ test('non-CMS management routes and failed bodies keep cmsSynced false, tenant i
   assert.deepEqual(cmsStore.view('new').docs, {});
   assert.deepEqual(cmsStore.view('new').types, {});
 });
+
+test('pulled tenants accept synonyms and pins, slot-only synonym DELETE covers all languages, and string topic webhooks match', async t => {
+  const {gw, options} = await setup(t);
+  await runPull(options);
+  assert.equal((await gw.request('/resources/synonyms?language_routing=en&synonym_slot=two', {method: 'PUT', body: 'one, Synthetic', headers: {'Content-Type': 'text/plain'}, auth: basic(B)})).status, 204);
+  assert.equal((await gw.request('/resources/synonyms?language_routing=sv&synonym_slot=two', {method: 'PUT', body: 'ett, Synthetic', headers: {'Content-Type': 'text/plain'}, auth: basic(B)})).status, 204);
+  const pinnedRes = await gw.request('/api/pinned/collections', {method: 'POST', body: {title: 'Pulled Pins', key: 'pulled-pins', isActive: true}, auth: basic(B)});
+  assert.equal(pinnedRes.status, 200);
+  assert.equal((await gw.request('/resources/synonyms?synonym_slot=two', {method: 'DELETE', auth: basic(B)})).status, 204);
+  assert.equal((await gw.request('/resources/synonyms?language_routing=en&synonym_slot=two', {auth: basic(B)})).data, '');
+  assert.equal((await gw.request('/resources/synonyms?language_routing=sv&synonym_slot=two', {auth: basic(B)})).data, '');
+  const delivered = [];
+  const hookServer = http.createServer((req, res) => {
+    let body = ''; req.on('data', c => { body += c; });
+    req.on('end', () => { delivered.push(JSON.parse(body)); res.writeHead(204).end(); });
+  });
+  await new Promise(resolve => hookServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => hookServer.close(resolve)));
+  assert.equal((await gw.request('/api/webhooks', {method: 'POST', body: {url: `http://127.0.0.1:${hookServer.address().port}/hook`, topic: 'doc.updated'}, auth: basic(A)})).status, 200);
+  assert.equal((await gw.request('/_doc/str-topic', {method: 'POST', body: makeDoc('str-topic'), auth: basic(A)})).status, 200);
+  for (let i = 0; i < 40 && !delivered.length; i++) await sleep(20);
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].data.docId, 'str-topic');
+});

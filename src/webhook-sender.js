@@ -7,10 +7,11 @@ const retryDelays = [250, 500];
 const attemptTimeout = 1000;
 
 function matchesTopic(topics, {subject, action}) {
-  // Optimizely's Manage webhooks page defines subject and action wildcards.
+  // Optimizely's Manage webhooks page defines subject and action wildcards; Add webhook also shows singular topic.
   if (topics == null) return true;
-  return Array.isArray(topics) && (!topics.length || topics.some(topic =>
-    [subject, '*'].some(s => [action, '*'].some(a => topic === `${s}.${a}`))));
+  const list = typeof topics === 'string' ? [topics] : topics;
+  return Array.isArray(list) && (!list.length || list.some(topic =>
+    typeof topic === 'string' && [subject, '*'].some(s => [action, '*'].some(a => topic === `${s}.${a}`))));
 }
 
 function matchesFilters(filters, documents) {
