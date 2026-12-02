@@ -57,7 +57,7 @@ export function truncate(body) {
 
 /** A separate ring and rotated files for every tenant, including unrouted requests. */
 export class RequestLog {
-  constructor(dir, logger) { this.dir = dir; this.logger = logger; this.recent = []; this.number = 0; this.loaded = false; }
+  constructor(dir, logger) { this.dir = dir; this.logger = logger; this.recent = []; this.number = 0; this.loaded = false; this.generation = 0; }
   load() {
     if (this.loaded) return;
     this.loaded = true;
@@ -93,6 +93,7 @@ export class RequestLog {
     } catch (error) { this.logger.error(`Request log failed: ${error.message}`); }
   }
   clear() {
+    this.generation++;
     this.load(); const removed = {requests: this.recent.length, requestFiles: 0};
     this.recent.length = 0;
     if (this.dir !== ':memory:' && existsSync(this.dir)) for (const name of readdirSync(this.dir)) {

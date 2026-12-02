@@ -1,7 +1,8 @@
 /** Combine source definitions without changing any stored model. */
-export function mergeSourceModels(sources, onConflict = () => {}) {
-  if (!Object.hasOwn(sources, 'default')) return undefined;
-  const model = {...sources.default, contentTypes: {...sources.default.contentTypes}, propertyTypes: {...sources.default.propertyTypes}};
+export function mergeSourceModels(sources, onConflict = () => {}, {allowExternalOnly = false} = {}) {
+  if (!Object.hasOwn(sources, 'default') && !allowExternalOnly) return undefined;
+  const defaults = sources.default ?? {};
+  const model = {...defaults, contentTypes: {...defaults.contentTypes}, propertyTypes: {...defaults.propertyTypes}};
   const names = new Set([...Object.keys(model.contentTypes), ...Object.keys(model.propertyTypes)]);
   for (const [source, extra] of Object.entries(sources)) {
     if (source === 'default') continue;

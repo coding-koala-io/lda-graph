@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {writeFileSync} from 'node:fs';
+import {join} from 'node:path';
 import {gateway, success, BASIC} from './helpers.js';
-import {tenants, A, basic} from './tenant-helpers.js';
+import {tenants, A, basic, scratch} from './tenant-helpers.js';
 import {MODEL, KEY, GUID, ID, document, stream, index, SEARCH, GET_CONTENT, ARTICLE, CONTENT, ITEM} from './fixtures.js';
 
 test('startup model GET/PUT/POST, minimal schema, source and purge endpoints', async t => {
@@ -58,18 +60,17 @@ test('stream index/delete/delete_by_paths, ordered operations, journals and jobs
   const result = await request('/_stream', {method: 'POST', body});
   const id = result.data.journalId;
   const journal = (await request(`/journal/stream/stream/${id}`)).data;
-  assert.equal(journal.status, 'done'); assert.equal(journal.errors, false);
+  assert.equal(journal.status, 'Completed'); assert.equal(journal.errors, false);
   assert.deepEqual(journal.items.map(i => i.index.Result), ['created', 'deleted', 'created', 'deleted']);
   assert.deepEqual(Object.keys(server.store.state.docs), [ID]);
   const job = {id: 'job', details: [{id, status: 'Processing'}]};
   await request('/journal/indexing', {method: 'POST', body: job});
   const storedJob = (await request('/journal/indexing/job')).data;
-  assert.deepEqual({id: storedJob.id, details: storedJob.details}, job);
-  assert.deepEqual(storedJob, job); assert.equal(Object.hasOwn(storedJob, 'ts'), false);
+  assert.deepEqual(storedJob, {id: 'job', details: [{id, status: 'Completed'}]});
   assert.deepEqual((await request('/journal/indexing/job/status')).data, {id: 'job', status: 'Success', failingJournals: [], error: null, totalJournalIds: 1, succeededJournalIds: 1, failedJournalIds: 0, queuedJournalIds: 0});
   const detail = {id, Status: 'Processing'};
   await request('/journal/indexing', {method: 'POST', body: {id: 'cms12', Details: [detail]}});
-  assert.deepEqual((await request('/journal/indexing/cms12')).data.details, [{...detail, status: 'Processing'}]);
+  assert.deepEqual((await request('/journal/indexing/cms12')).data.details, [{id, Status: 'Completed', status: 'Completed'}]);
   assert.equal((await request('/journal/indexing/missing/status')).status, 404);
   assert.equal((await request('/journal/stream/missing')).status, 404);
 });
@@ -79,12 +80,38 @@ test('malformed stream recovers, missing source leaves next action intact, job r
   const body = stream('invalid json', {index: {_id: 'missing'}}, {index: {_id: 'bad'}}, '{bad document', {index: {_id: 'good'}}, document(), {delete_by_paths: {}}, {paths: []}, {delete: {_id: 'absent'}});
   const {data: {journalId}} = await request('/_stream', {method: 'POST', body});
   const journal = (await request(`/journal/stream/${journalId}`)).data;
+  assert.equal(journal.status, 'CompletedWithErrors');
   assert.equal(journal.errors, true); assert.equal(journal.items.filter(i => i.index.Status === 400).length, 4);
   assert.equal(journal.items.at(-1).index.Result, 'not_found');
   assert.ok(server.store.state.docs.good);
   await request('/journal/indexing', {method: 'POST', body: {id: 'failed', details: [{id: journalId}]}});
+  assert.deepEqual((await request('/journal/indexing/failed')).data, {id: 'failed', details: [{id: journalId, status: 'CompletedWithErrors'}]});
   const status = (await request('/journal/indexing/failed/status')).data;
   assert.equal(status.status, 'Error'); assert.deepEqual(status.failingJournals, [journalId]); assert.equal(status.failedJournalIds, 1);
+});
+
+test('pre-fix stored jobs and journals report each batch outcome on both endpoints', async t => {
+  const dataDir = scratch(t);
+  const ts = '2026-01-01T00:00:00.000Z';
+  const ids = ['ok', 'stream/bad', 'expired'];
+  writeFileSync(join(dataDir, 'store.ndjson'), [
+    {record: 'header', version: 1},
+    {record: 'journals', id: 'ok', value: {ts, took: 0, errors: false, status: 'done', items: []}},
+    {record: 'journals', id: 'bad', value: {ts, took: 1, errors: true, status: 'done', items: []}},
+    {record: 'jobs', id: 'old', value: {ts, ogJobId: 'cms-job', id: 'old', details: ids.map(id => ({id, status: 'Processing'}))}},
+    {record: 'end'},
+  ].map(record => JSON.stringify(record)).join('\n'));
+  const {request} = await gateway(t, {dataDir, tenantsFile: join(dataDir, 'absent.json')});
+  assert.deepEqual((await request('/journal/indexing/old')).data, {id: 'old', details: [
+    {id: 'ok', status: 'Completed'}, {id: 'stream/bad', status: 'CompletedWithErrors'}, {id: 'expired', status: 'Completed'},
+  ]});
+  assert.deepEqual((await request('/journal/indexing/old/status')).data, {
+    id: 'old', status: 'Error', failingJournals: ['stream/bad'], error: null,
+    totalJournalIds: 3, succeededJournalIds: 2, failedJournalIds: 1, queuedJournalIds: 0,
+  });
+  assert.deepEqual((await request('/journal/stream/ok')).data, {took: 0, errors: false, status: 'Completed', items: []});
+  assert.deepEqual((await request('/journal/stream/stream/bad')).data, {took: 1, errors: true, status: 'CompletedWithErrors', items: []});
+  assert.equal((await request('/journal/stream/expired')).status, 404);
 });
 
 test('snapshot protection, soft deletion and _doc event upsert', async t => {

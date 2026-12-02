@@ -44,7 +44,7 @@ export async function explorerHtml(runtime, params) {
   const tenant = runtime.tenant; const hasNew = Boolean(runtime.store.state.slots.new);
   const slot = hasNew && params.get('slot') === 'new' ? 'new' : 'live';
   const base = {tenant: tenant.id, ...(slot === 'new' ? {slot: 'new'} : {})};
-  const docs = runtime.store.slot(slot).docs;
+  const docs = runtime.store.view(slot).docs;
   const graphiqlUrl = '/graphiql?' + new URLSearchParams(base);
   const toggle = hasNew ? `<p>Slot: ${slot === 'live' ? '<strong>live</strong>' : link(url({tenant: tenant.id}), 'live')} · ${slot === 'new' ? '<strong>new</strong>' : link(url({tenant: tenant.id, slot: 'new'}), 'new')}</p>` : '';
   const search = `<form method="get" action="/explorer"><div class="fields">${hidden('tenant', tenant.id)}${slot === 'new' ? hidden('slot', 'new') : ''}<label>Search all content<br><input type="search" name="q" value="${e(params.get('q') ?? '')}"></label><button>Search</button></div></form>`;
@@ -85,7 +85,7 @@ export async function explorerHtml(runtime, params) {
 
   const counts = new Map();
   const definitions = new Map();
-  const models = runtime.store.slot(slot).types;
+  const models = runtime.store.view(slot).types;
   for (const model of [models.default, ...Object.entries(models).filter(([id]) => id !== 'default').map(([, model]) => model)]) {
     for (const [name, definition] of Object.entries(model?.contentTypes ?? {})) if (!definitions.has(name)) definitions.set(name, definition);
   }

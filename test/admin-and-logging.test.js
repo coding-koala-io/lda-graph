@@ -182,11 +182,11 @@ test('protocol journals/jobs preserve their wire shapes while dashboard timestam
   const gw = await tenants(t); const stream = await gw.request('/_stream', {method: 'POST', auth: basic(A), body: index('doc', document())});
   const id = stream.data.journalId; const runtime = gw.server.tenants.get(A.id);
   const result = await gw.request('/journal/stream/' + id, {auth: basic(A)});
-  const {ts, ...wire} = runtime.store.state.journals[id]; assert.ok(ts); assert.deepEqual(result.data, wire);
+  const {ts, ...wire} = runtime.store.state.journals[id]; assert.ok(ts); assert.deepEqual(result.data, {...wire, status: 'Completed'});
   assert.deepEqual(Object.keys(result.data).sort(), ['errors', 'items', 'status', 'took']);
   const input = {id: 'job', details: [{id: 'stream/' + id, status: 'Processing'}], label: 'CMS job'};
   await gw.request('/journal/indexing', {method: 'POST', auth: basic(A), body: input, headers: {'og-job-id': 'CMS header'}});
-  assert.deepEqual((await gw.request('/journal/indexing/job', {auth: basic(A)})).data, input);
+  assert.deepEqual((await gw.request('/journal/indexing/job', {auth: basic(A)})).data, {...input, details: [{...input.details[0], status: 'Completed'}]});
   const status = (await gw.request('/journal/indexing/job/status', {auth: basic(A)})).data; assert.equal(status.status, 'Success'); assert.equal(Object.hasOwn(status, 'ts'), false);
   const admin = (await gw.request('/tenants/' + A.id + '/jobs', {auth: null})).data[0]; assert.ok(admin.ts); assert.equal(admin.ogJobId, 'CMS header');
 });
