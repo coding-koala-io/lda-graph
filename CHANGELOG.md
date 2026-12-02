@@ -4,7 +4,7 @@ Not affiliated with or endorsed by Optimizely.
 
 All notable changes are documented here, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and semantic versioning.
 
-## [Unreleased]
+## [1.4.2] - 2026-12-02
 
 ### Added
 - Optional, Windows-user pull command to copy published Graph content with a single key, or indexed drafts with the developer's own AppKey and Secret. Includes read-only request enforcement, atomic staging/resume, local-edit protection, provenance, deletion and synthetic offline tests.
