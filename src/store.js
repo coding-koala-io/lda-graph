@@ -46,6 +46,14 @@ function restoreSlot(value) {
   return slot;
 }
 
+function moveLiveTombstone(slot, id, record) {
+  if (record.normalized._deleted || !own(slot.tombstones, id)) return;
+  const watermark = Date.parse(slot.tombstones[id]);
+  if (!Number.isFinite(watermark)) return;
+  record.deleteWatermark = watermark;
+  delete slot.tombstones[id];
+}
+
 /** Single-process store with atomic, coalesced asynchronous persistence. */
 export class Store {
   #disposal = new AbortController();
@@ -114,6 +122,12 @@ export class Store {
             for (const slot of ['new', 'old']) if (loaded.slots?.[slot]) this.state.slots[slot] = restoreSlot(loaded.slots[slot]);
           }
           const needsTrim = Object.keys(this.state.journals).length > 1000 || Object.keys(this.state.jobs).length > 200;
+          for (const slot of [this.state, this.state.slots.new, this.state.slots.old]) {
+            if (!slot) continue;
+            for (const id of Object.keys(slot.tombstones)) {
+              if (own(slot.docs, id)) moveLiveTombstone(slot, id, slot.docs[id]);
+            }
+          }
           this.trim('journals', 1000); this.trim('jobs', 200);
           if (file === ndjson && !needsTrim) this.savedRevision = this.revision;
         } catch (error) {
@@ -280,6 +294,10 @@ export class Store {
         yield record === 'docs'
           ? JSON.stringify({record, slot, id}).slice(0, -1) + ',"value":{"raw":' + value.rawJson + ',' + JSON.stringify({snapshotTime: value.normalized._modified, locale: value.normalized._metadata?.locale}).slice(1) + '}\n'
           : line({record, slot, id, value});
+        if (record === 'docs' && Number.isFinite(value.deleteWatermark)) {
+          // Keep the existing on-disk tombstone format for older readers.
+          yield line({record: 'tombstones', slot, id, value: new Date(value.deleteWatermark).toISOString()});
+        }
       }
     }
     for (const record of ['journals', 'jobs']) for (const id of Object.keys(state[record])) yield line({record, id, value: state[record][id]});
@@ -343,7 +361,9 @@ export class Store {
     if (typeof id !== 'string' || !id || !raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Index requires _id and an object document');
     const target = this.slot(slot, true);
     const old = own(target.docs, id) ? target.docs[id] : null;
-    if (snapshotTime && (Date.parse(old?.normalized._modified) > Date.parse(snapshotTime) || Date.parse(own(target.tombstones, id) ? target.tombstones[id] : null) > Date.parse(snapshotTime))) return {Status: 200, _index: 'default', _id: id, Result: 'noop'};
+    const watermark = own(target.tombstones, id) ? Date.parse(target.tombstones[id]) : old?.deleteWatermark;
+    const time = Date.parse(snapshotTime);
+    if (snapshotTime && (Date.parse(old?.normalized._modified) > time || watermark > time)) return {Status: 200, _index: 'default', _id: id, Result: 'noop'};
     const record = normalizeDocument(raw, id, snapshotTime, locale);
     const models = this.ownershipModels(target);
     let owner = inferOwner(record.normalized, models);
@@ -352,6 +372,10 @@ export class Store {
     // Candidate-slot ('new') or single-source ingestion is provisional CMS content unless an external schema claims it.
     if (owner == null && (slot === 'new' || !hasExternalSource(models))) owner = {fallback: 'default'};
     if (typeof previousOwner === 'string' && typeof owner === 'string' && previousOwner !== owner) throw new Error(`Conflicting source document ID ${id}`);
+    // Keep the original replay cutoff with a restored document. An untimestamped
+    // update can replace _modified, so the two timestamps serve different purposes.
+    if (old) record.deleteWatermark = old.deleteWatermark;
+    moveLiveTombstone(target, id, record);
     assign(target.owners, id, owner);
     updateIndex(target.docs, id, old, record);
     assign(target.docs, id, record);
@@ -362,16 +386,18 @@ export class Store {
   delete(id, {slot = 'live', hard = true, snapshotTime, onChange} = {}) {
     if (typeof id !== 'string' || !id) throw new Error('Delete requires _id');
     const target = this.slot(slot, true);
-    const exists = own(target.docs, id);
-    if (snapshotTime && (Date.parse(exists ? target.docs[id].normalized._modified : null) > Date.parse(snapshotTime) || Date.parse(own(target.tombstones, id) ? target.tombstones[id] : null) > Date.parse(snapshotTime))) return {Status: 200, _index: 'default', _id: id, Result: 'noop'};
-    const hasSnapshot = Boolean(snapshotTime && Number.isFinite(Date.parse(snapshotTime)));
-    if (hasSnapshot || own(target.tombstones, id)) {
+    const old = own(target.docs, id) ? target.docs[id] : null;
+    const watermark = own(target.tombstones, id) ? Date.parse(target.tombstones[id]) : old?.deleteWatermark;
+    const time = Date.parse(snapshotTime);
+    if (snapshotTime && (Date.parse(old?.normalized._modified) > time || watermark > time)) return {Status: 200, _index: 'default', _id: id, Result: 'noop'};
+    const hasSnapshot = Boolean(snapshotTime && Number.isFinite(time));
+    if (hasSnapshot || own(target.tombstones, id) || Number.isFinite(watermark)) {
       const models = this.ownershipModels(target);
       assign(target.owners, id, recordedOwner(target, id, models) ?? (slot === 'new' || !hasExternalSource(models) ? {fallback: 'default'} : null));
     }
     if (hasSnapshot) assign(target.tombstones, id, snapshotTime);
-    if (exists) {
-      const old = target.docs[id];
+    else if (!own(target.tombstones, id) && Number.isFinite(watermark)) assign(target.tombstones, id, new Date(watermark).toISOString());
+    if (old) {
       const record = hard ? null : normalizeDocument({...old.raw, _deleted: true}, id, snapshotTime ?? old.normalized._modified, old.normalized._metadata?.locale);
       if (record) record.normalized = {...old.normalized, _deleted: true, ...(snapshotTime ? {_modified: snapshotTime} : {})};
       updateIndex(target.docs, id, old, record);
@@ -382,7 +408,15 @@ export class Store {
       if (hard || !old.normalized._deleted) onChange?.(undefined, old.normalized, slot);
     }
     this.changed();
-    return {Status: 200, _index: 'default', _id: id, Result: exists ? 'deleted' : 'not_found'};
+    return {Status: 200, _index: 'default', _id: id, Result: old ? 'deleted' : 'not_found'};
+  }
+  clearDocuments(slot) {
+    const target = this.slot(slot, true);
+    for (const id in target.docs) if (own(target.docs, id)) {
+      const {deleteWatermark} = target.docs[id];
+      if (Number.isFinite(deleteWatermark) && !own(target.tombstones, id)) assign(target.tombstones, id, new Date(deleteWatermark).toISOString());
+    }
+    target.docs = {};
   }
   stream(body, defaultSlot = 'live', onChange) {
     const started = performance.now();
