@@ -6,6 +6,7 @@ import {join, resolve, relative, isAbsolute} from 'node:path';
 import {Store} from '../src/store.js';
 import {getIndex, candidatesFor} from '../src/indexes.js';
 import {compileWhere, matchWhere, evaluateQuery} from '../src/query-engine.js';
+import {clearTenant, stats} from '../src/dashboard-data.js';
 import {recycleDecision, recycleSettings, startRecycle} from '../src/recycle.js';
 import {document, MODEL} from './fixtures.js';
 import {quiet} from './helpers.js';
@@ -53,6 +54,84 @@ test('required index clauses never narrow optional or uninterpretable predicates
   store.upsert('skip', document({_metadata___skip: {key: 'secret', types: ['_Content']}}));
   assert.deepEqual(candidatesFor(store.state.docs, '_Content', {where: {_metadata: {key: {eq: 'secret'}}}}), []);
   assert.deepEqual(candidatesFor(store.state.docs, '_Content', {where: {_and: [{_metadata: {key: {in: ['two']}}}]}}), ['two']);
+});
+
+test('republishing preserves unchanged index buckets and replaces obsolete values', t => {
+  const store = storeFor(t);
+  store.upsert('article', document({metadata: {key: 'stable', url: {default: ['/old', '/shared']}}}));
+  const index = getIndex(store.state.docs);
+  const keys = index.byValue.get('_metadata.key');
+  const urls = index.byValue.get('_metadata.url.default');
+  const key = keys.get('stable'), shared = urls.get('/shared');
+
+  store.upsert('article', document({metadata: {key: 'STABLE', url: {default: ['/shared', '/new', '/shared']}}}));
+
+  assert.strictEqual(keys.get('stable'), key);
+  assert.strictEqual(urls.get('/shared'), shared);
+  assert.equal(urls.has('/old'), false);
+  assert.deepEqual([...urls.get('/new')], ['article']);
+});
+
+test('index tables compact under sustained ID churn and keep candidate order', t => {
+  const store = storeFor(t);
+  const raw = document();
+  for (let i = 0; i < 1100; i++) store.upsert(`original-${i}`, raw);
+  const index = getIndex(store.state.docs);
+  const sequence = index.sequence, ids = index.byValue.get('_id'), articles = index.byType.get('ArticlePage');
+  for (let i = 0; i < 1024; i++) {
+    store.delete(`original-${i}`);
+    store.upsert(`replacement-${i}`, raw);
+  }
+  assert.notStrictEqual(index.sequence, sequence);
+  assert.notStrictEqual(index.byValue.get('_id'), ids);
+  assert.notStrictEqual(index.byType.get('ArticlePage'), articles);
+  assert.deepEqual(candidatesFor(store.state.docs, 'ArticlePage', {}), Object.keys(store.state.docs));
+  assert.deepEqual(candidatesFor(store.state.docs, 'ArticlePage', {ids: ['original-0', 'replacement-0']}), ['replacement-0']);
+});
+
+test('republished documents compact delete markers and retain replay protection through reload, untimestamped writes, and slot swaps', async t => {
+  const dataDir = scratch(t);
+  const store = storeFor(t, {dataDir});
+  const old = '2026-01-01T00:00:01Z', deleted = '2026-01-01T00:00:02.123Z', fresh = '2026-01-01T00:00:03Z';
+  const raw = document({metadata: {lastModified: old}});
+  store.delete('article', {snapshotTime: deleted});
+  assert.equal(store.upsert('article', raw, {snapshotTime: old}).Result, 'noop');
+  assert.equal(store.upsert('article', raw, {snapshotTime: fresh}).Result, 'created');
+  assert.deepEqual(store.state.tombstones, {});
+  await store.flush();
+
+  const restored = storeFor(t, {dataDir});
+  assert.deepEqual(restored.state.tombstones, {});
+  restored.upsert('article', raw);
+  assert.equal(restored.upsert('article', raw, {snapshotTime: old}).Result, 'noop');
+  assert.equal(restored.delete('article', {snapshotTime: old}).Result, 'noop');
+  restored.delete('article');
+  assert.equal(restored.state.tombstones.article, deleted);
+  assert.equal(restored.upsert('article', raw, {snapshotTime: deleted}).Result, 'created');
+  restored.clearDocuments('live');
+  assert.equal(restored.upsert('article', raw, {snapshotTime: old}).Result, 'noop');
+  restored.upsert('article', raw, {snapshotTime: fresh});
+
+  // Verify Smooth Rebuild accept + revert preserves deleteWatermark replay protection alongside external DAM sources.
+  restored.setTypes(MODEL);
+  restored.setTypes({contentTypes: {cmp_PublicImageAsset: {contentType: ['_Item'], properties: {Title: {type: 'String'}}}}}, {source: 'cmp'});
+  restored.upsert('asset-1', {__typename: 'cmp_PublicImageAsset', Title: 'Original', _rbac: ['r:Everyone:Read']});
+  restored.delete('asset-1', {snapshotTime: deleted});
+  restored.upsert('asset-1', {__typename: 'cmp_PublicImageAsset', Title: 'Restored', _rbac: ['r:Everyone:Read']}, {snapshotTime: fresh});
+  assert.deepEqual(restored.state.tombstones, {});
+  restored.mutate('deployNewAccountVersion');
+  restored.setTypes(MODEL, {slot: 'new'});
+  restored.upsert('candidate', raw, {slot: 'new'});
+  await restored.mutateDurably('useNewAccountVersion');
+  assert.equal(restored.upsert('asset-1', {__typename: 'cmp_PublicImageAsset', Title: 'Stale', _rbac: ['r:Everyone:Read']}, {snapshotTime: old}).Result, 'noop');
+  await restored.mutateDurably('useOldAccountVersion');
+  const reloadedAfterSwap = storeFor(t, {dataDir});
+  assert.equal(reloadedAfterSwap.upsert('article', raw, {snapshotTime: old}).Result, 'noop');
+  assert.equal(reloadedAfterSwap.upsert('asset-1', {__typename: 'cmp_PublicImageAsset', Title: 'Stale', _rbac: ['r:Everyone:Read']}, {snapshotTime: old}).Result, 'noop');
+
+  const runtime = {store: reloadedAfterSwap, tenant: {id: 'default'}, log: {recent: []}, rebuild() {}};
+  assert.equal(stats(runtime).tombstones, 2);
+  assert.deepEqual(clearTenant(runtime, ['content']), {docs: 2, tombstones: 2});
 });
 
 test('compiled filters match the reference evaluator including arrays, scores, nulls and HTML', t => {

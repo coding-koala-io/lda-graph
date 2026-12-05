@@ -4,6 +4,12 @@ Not affiliated with or endorsed by Optimizely.
 
 All notable changes are documented here, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and semantic versioning.
 
+## [1.4.3] - 2026-12-05
+
+### Fixed
+- Memory growth under repeated content re-publishing and delete-restore cycles: unchanged index entries stay in place, churned index maps and sets compact automatically, and superseded delete watermarks live on document records instead of accumulating tombstones.
+- CMS 12 PascalCase indexing job `Details` (`Id` and `Status`) per-journal completion status reporting (`Completed` or `CompletedWithErrors`) alongside CMS 13 camelCase `details`.
+
 ## [1.4.2] - 2026-12-02
 
 ### Added
