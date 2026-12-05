@@ -31,7 +31,7 @@ export function stripHtml(text) {
 // Inspection is deliberately non-memoizing: queries never inflate the raw graph.
 const rawProperty = {enumerable: true, configurable: true, get() { return JSON.parse(this.rawJson); }};
 
-/** @returns {{raw: object, rawJson: string, normalized: object, searchable: string[], skipped: string[]}} */
+/** @returns {{raw: object, rawJson: string, normalized: object, searchable: string[], skipped: string[], deleteWatermark: number}} */
 export function normalizeDocument(raw, id, snapshotTime, locale) {
   const searchable = new Set();
   const skipped = new Set();
@@ -64,7 +64,7 @@ export function normalizeDocument(raw, id, snapshotTime, locale) {
   if (normalized._metadata?.version != null) normalized._metadata.version = String(normalized._metadata.version);
   if (locale != null && normalized._metadata && !normalized._metadata.locale) normalized._metadata.locale = locale;
   Object.assign(normalized, {_id: id, _modified: snapshotTime ?? normalized._metadata?.lastModified ?? null, _deleted: !!normalized._deleted});
-  const record = {normalized, searchable: [...searchable], skipped: [...skipped]};
+  const record = {normalized, searchable: [...searchable], skipped: [...skipped], deleteWatermark: NaN};
   Object.defineProperty(record, 'rawJson', {value: JSON.stringify(raw), writable: true, configurable: true});
   Object.defineProperty(record, 'raw', rawProperty);
   return record;

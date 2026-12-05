@@ -5,6 +5,13 @@ import {queueBulkChanges} from './webhook-sender.js';
 
 import {ownValue} from './http-utils.js';
 export {ownValue};
+function tombstoneCount(slot) {
+  if (!slot) return 0;
+  let count = Object.keys(slot.tombstones).length;
+  for (const id in slot.docs) if (Number.isFinite(ownValue(slot.docs, id)?.deleteWatermark)) count++;
+  return count;
+}
+
 export function jobs(runtime, limit = 50) {
   const store = runtime.store;
   return Object.values(store.state.jobs).filter(job => job && typeof job === 'object').slice(-limit).reverse().map(job => {
@@ -22,7 +29,9 @@ export function jobs(runtime, limit = 50) {
 export function stats(runtime) {
   const store = runtime.store; const model = store.state.types.default;
   const counts = new Map(); const statuses = {Published: 0, Draft: 0, other: 0};
-  for (const {normalized: doc} of Object.values(store.state.docs)) {
+  let liveTombstones = Object.keys(store.state.tombstones).length;
+  for (const {normalized: doc, deleteWatermark} of Object.values(store.state.docs)) {
+    if (Number.isFinite(deleteWatermark)) liveTombstones++;
     const meta = doc._metadata ?? {}; const status = String(meta.status ?? '');
     const group = status.toLowerCase() === 'published' ? 'Published' : status.toLowerCase() === 'draft' ? 'Draft' : 'other';
     statuses[group]++;
@@ -40,7 +49,7 @@ export function stats(runtime) {
   });
   return {id: runtime.tenant.id, docs: live, statuses, counts: [...counts].map(([key, count]) => ({type: JSON.parse(key)[0], locale: JSON.parse(key)[1], status: JSON.parse(key)[2], count})),
     sources, oldSlotExpires: store.previousSlotExpires(),
-    slots: {live, new: next ? Object.keys(next.docs).length : null, old: store.state.slots.old ? Object.keys(store.state.slots.old.docs).length : null}, tombstones: Object.keys(store.state.tombstones).length + Object.keys(next?.tombstones ?? {}).length,
+    slots: {live, new: next ? Object.keys(next.docs).length : null, old: store.state.slots.old ? Object.keys(store.state.slots.old.docs).length : null}, tombstones: liveTombstones + tombstoneCount(next),
     contentTypes: Object.keys(model?.contentTypes ?? {}).length, propertyTypes: Object.keys(model?.propertyTypes ?? {}).length, languages: Array.isArray(model?.languages) ? model.languages : [],
     typesUpdated: store.state.metadata.liveTypesUpdated ?? null, typesMethod: store.state.metadata.liveTypesMethod ?? null,
     lastSync: jobs(runtime)[0] ?? null, lastRequest: runtime.log.recent.at(-1)?.ts ?? null, storeBytes};
@@ -62,7 +71,7 @@ export function clearTenant(runtime, what) {
         for (const {normalized} of Object.values(slot.docs)) changes.push([normalized]);
       }
       removed.docs = (removed.docs ?? 0) + Object.keys(slot.docs).length;
-      removed.tombstones = (removed.tombstones ?? 0) + Object.keys(slot.tombstones).length;
+      removed.tombstones = (removed.tombstones ?? 0) + tombstoneCount(slot);
       slot.docs = {}; slot.tombstones = {}; slot.owners = {};
     }
     if (all || what.includes('types')) {
