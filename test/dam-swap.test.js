@@ -12,7 +12,7 @@ const str = {type: 'String'};
 const CMP = {label: 'DAM v1', contentTypes: {
   cmp_PublicImageAsset: {contentType: ['_Item'], properties: {Title: str, Details: {type: 'AssetDetails'}}},
 }, propertyTypes: {AssetDetails: {properties: {Caption: str}}}};
-const OTHER = {contentTypes: {PartnerPhoto: {contentType: ['_Item'], properties: {Title: str}}}};
+const OTHER = {contentTypes: {CatalogPhoto: {contentType: ['_Item'], properties: {Title: str}}}};
 const asset = (Title, extra = {}) => ({__typename: 'cmp_PublicImageAsset', _itemMetadata: {key: Title},
   _assetMetadata: {url: `/assets/${Title}.png`}, _rbac: ['r:Everyone:Read'], Title, Details: {Caption: Title}, ...extra});
 const page = id => document({metadata: {key: id}, Related: {item: 'asset-a', url: {graph: 'graph://cmp/cmp_PublicImageAsset/asset-a'}}});
@@ -55,7 +55,7 @@ async function assertSource(gw, source, expected) {
   assert.deepEqual((await gw.request(`/api/content/v3/types?id=${source}`)).data, expected);
 }
 
-test('2723 A1: CMS-only rebuild retains DAM bodies, IDs and source/type endpoints', async t => {
+test('Smooth rebuild A1: CMS-only rebuild retains DAM bodies, IDs and source/type endpoints', async t => {
   const gw = await seed(t); const before = await items(gw); const raw = store(gw).state.docs['asset-a'].raw;
   await mutation(gw, 'deployNewAccountVersion');
   assert.deepEqual(await items(gw, undefined, undefined, {headers: QUERY_NEW}), before);
@@ -66,7 +66,7 @@ test('2723 A1: CMS-only rebuild retains DAM bodies, IDs and source/type endpoint
   await assertSource(gw, 'cmp', CMP);
 });
 
-test('2723 A2: references resolve in both views with Basic/public auth and preserve ACLs', async t => {
+test('Smooth rebuild A2: references resolve in both views with Basic/public auth and preserve ACLs', async t => {
   const gw = await seed(t); await candidate(gw);
   const query = '{ArticlePage{item{_id Related{item{... on cmp_PublicImageAsset{Title _id}}}}}}';
   for (const headers of [{}, QUERY_NEW]) for (const auth of [BASIC, 'epi-single public']) {
@@ -81,9 +81,9 @@ test('2723 A2: references resolve in both views with Basic/public auth and prese
   assert.equal(success(await gw.gql(query, {}, {auth: 'epi-single public'}), 'ArticlePage').item.Related.item, null);
 });
 
-test('2723 A3: complete CMS replacement preserves property types and a non-prefixed external source', async t => {
-  const gw = await seed(t); await types(gw, 'partner', OTHER);
-  await put(gw, 'partner', {__typename: 'PartnerPhoto', Title: 'partner', _rbac: ['r:Everyone:Read']});
+test('Smooth rebuild A3: complete CMS replacement preserves property types and a non-prefixed external source', async t => {
+  const gw = await seed(t); await types(gw, 'catalog', OTHER);
+  await put(gw, 'catalog', {__typename: 'CatalogPhoto', Title: 'catalog', _rbac: ['r:Everyone:Read']});
   const model = structuredClone(MODEL); delete model.contentTypes.StandardPage;
   model.contentTypes.NewPage = {contentType: ['_Page'], properties: {Title: str}};
   await candidate(gw, 'new-page', model); await put(gw, 'new-type', document({__typename: 'NewPage', metadata: {types: ['NewPage', '_Page']}}), NEW);
@@ -91,11 +91,11 @@ test('2723 A3: complete CMS replacement preserves property types and a non-prefi
   assert.ok((await gw.gql('{StandardPage{total}}')).errors);
   assert.deepEqual(await ids(gw, 'ArticlePage'), ['new-page']); assert.deepEqual(await ids(gw, 'NewPage'), ['new-type']);
   assert.equal((await items(gw, undefined, undefined, {auth: 'epi-single public'})).length, 2);
-  assert.deepEqual(await items(gw, 'PartnerPhoto', 'Title', {auth: 'epi-single public'}), [{Title: 'partner'}]);
-  await assertSource(gw, 'partner', OTHER); await assertSource(gw, 'cmp', CMP);
+  assert.deepEqual(await items(gw, 'CatalogPhoto', 'Title', {auth: 'epi-single public'}), [{Title: 'catalog'}]);
+  await assertSource(gw, 'catalog', OTHER); await assertSource(gw, 'cmp', CMP);
 });
 
-test('2723 A4: concrete-type ownership survives reload; shared abstract bases do not own documents', async t => {
+test('Smooth rebuild A4: concrete-type ownership survives reload; shared abstract bases do not own documents', async t => {
   const dataDir = scratch(t); let gw = await seed(t, {dataDir});
   await put(gw, 'base-only', {__typename: '_Item', _metadata: {types: ['_Item']}, _rbac: ['r:Everyone:Read']});
   delete store(gw).state.owners['asset-a']; // Legacy concrete-type record with no ownership entry.
@@ -106,7 +106,7 @@ test('2723 A4: concrete-type ownership survives reload; shared abstract bases do
   assert.notEqual(store(gw).state.owners['base-only'], 'default');
 });
 
-test('2723 A5: legacy unknowns are retained and ambiguous ownership, ID/schema collisions reject atomically', async t => {
+test('Smooth rebuild A5: legacy unknowns are retained and ambiguous ownership, ID/schema collisions reject atomically', async t => {
   const dataDir = scratch(t);
   let gw = await seed(t, {dataDir});
   await put(gw, 'unknown', {__typename: 'UnregisteredLegacy', Value: 'retain'});
@@ -136,7 +136,7 @@ test('2723 A5: legacy unknowns are retained and ambiguous ownership, ID/schema c
   }
 });
 
-test('2723 B1: latest external creates/updates/deletes appear in both views and stale staged copies cannot win', async t => {
+test('Smooth rebuild B1: latest external creates/updates/deletes appear in both views and stale staged copies cannot win', async t => {
   const gw = await seed(t); await candidate(gw);
   await types(gw, 'cmp', CMP, NEW); await put(gw, 'asset-a', asset('stale-a'), NEW); await put(gw, 'asset-b', asset('stale-b'), NEW);
   await put(gw, 'asset-c', asset('created')); await put(gw, 'asset-a', asset('updated')); await remove(gw, 'asset-b');
@@ -146,7 +146,7 @@ test('2723 B1: latest external creates/updates/deletes appear in both views and 
   assert.equal(store(gw).state.owners['asset-b'], 'cmp'); assert.ok(store(gw).state.tombstones['asset-b']);
 });
 
-test('2723 B2: latest external schema/source metadata survives candidate full-type replacement and accept', async t => {
+test('Smooth rebuild B2: latest external schema/source metadata survives candidate full-type replacement and accept', async t => {
   const gw = await seed(t); await candidate(gw); await types(gw, 'cmp', CMP, NEW);
   const latest = structuredClone(CMP); latest.label = 'DAM v2'; latest.propertyTypes.AssetDetails.properties.Credit = str;
   latest.contentTypes.cmp_PublicImageAsset.properties.Rating = {type: 'Int'};
@@ -158,7 +158,7 @@ test('2723 B2: latest external schema/source metadata survives candidate full-ty
   assert.deepEqual((await items(gw, undefined, 'Details{Credit} Rating'))[0], {Details: {Credit: 'author'}, Rating: 42});
 });
 
-test('2723 B3: revert retains later DAM bodies/deletions/schema with and without restart', async t => {
+test('Smooth rebuild B3: revert retains later DAM bodies/deletions/schema with and without restart', async t => {
   for (const restart of [false, true]) {
     const dataDir = scratch(t); let gw = await seed(t, {dataDir}); await candidate(gw); await mutation(gw, 'useNewAccountVersion');
     await put(gw, 'asset-c', asset('created')); await put(gw, 'asset-a', asset('updated')); await remove(gw, 'asset-b');
@@ -172,7 +172,7 @@ test('2723 B3: revert retains later DAM bodies/deletions/schema with and without
   }
 });
 
-test('2723 B4: abandon and two later cycles retain current DAM and the latest CMS rollback', async t => {
+test('Smooth rebuild B4: abandon and two later cycles retain current DAM and the latest CMS rollback', async t => {
   const gw = await seed(t); await candidate(gw); await put(gw, 'asset-a', asset('during abandon'));
   await mutation(gw, 'abandonSlot'); assert.deepEqual(await ids(gw, 'ArticlePage'), ['old-page']);
   assert.equal((await items(gw))[0].Title, 'during abandon');
@@ -185,21 +185,21 @@ test('2723 B4: abandon and two later cycles retain current DAM and the latest CM
   assert.deepEqual(await items(gw, undefined, 'Title'), [{Title: 'between cycles'}]);
 });
 
-test('2723 B5: explicit source reset during rebuild survives accept/revert and keeps unrelated sources', async t => {
-  const gw = await seed(t); await types(gw, 'partner', OTHER);
-  await put(gw, 'partner', {__typename: 'PartnerPhoto', Title: 'keep'}); await candidate(gw);
+test('Smooth rebuild B5: explicit source reset during rebuild survives accept/revert and keeps unrelated sources', async t => {
+  const gw = await seed(t); await types(gw, 'catalog', OTHER);
+  await put(gw, 'catalog', {__typename: 'CatalogPhoto', Title: 'keep'}); await candidate(gw);
   await types(gw, 'cmp', CMP, NEW); await put(gw, 'staged-asset', asset('staged'), NEW);
   await gw.request('/api/content/v3/sources?id=cmp&mode=reset', {method: 'DELETE'});
   for (const action of ['useNewAccountVersion', 'useOldAccountVersion']) {
     await mutation(gw, action);
     assert.equal((await gw.request('/api/content/v3/types?id=cmp')).status, 404);
     assert.ok((await gw.gql('{cmp_PublicImageAsset{total}}')).errors);
-    assert.deepEqual(await ids(gw, 'PartnerPhoto'), ['partner']);
+    assert.deepEqual(await ids(gw, 'CatalogPhoto'), ['catalog']);
     assert.ok(Object.values(store(gw).state.docs).every(record => record.normalized.__typename !== 'cmp_PublicImageAsset'));
   }
 });
 
-test('2723 C1: restart boundaries retain ownership/schema/tombstones/candidate/rollback', async t => {
+test('Smooth rebuild C1: restart boundaries retain ownership/schema/tombstones/candidate/rollback', async t => {
   const dataDir = scratch(t); let gw = await seed(t, {dataDir}); await candidate(gw);
   gw = await reopen(t, gw, dataDir); assert.deepEqual(await ids(gw, 'ArticlePage', {headers: QUERY_NEW}), ['new-page']);
   await put(gw, 'asset-a', asset('updated')); await remove(gw, 'asset-b');
@@ -212,7 +212,7 @@ test('2723 C1: restart boundaries retain ownership/schema/tombstones/candidate/r
   assert.deepEqual(await ids(gw, 'ArticlePage'), ['old-page']); assert.deepEqual(await items(gw, undefined, 'Title'), [{Title: 'updated'}]);
 });
 
-test('2723 C2: completed external updates/deletes immediately before and after accept survive', async t => {
+test('Smooth rebuild C2: completed external updates/deletes immediately before and after accept survive', async t => {
   const dataDir = scratch(t); const gw = await seed(t, {dataDir}); await candidate(gw);
   await put(gw, 'asset-a', asset('before')); await remove(gw, 'asset-b');
   await mutation(gw, 'useNewAccountVersion'); assert.deepEqual(await items(gw, undefined, 'Title'), [{Title: 'before'}]);
@@ -223,7 +223,7 @@ test('2723 C2: completed external updates/deletes immediately before and after a
   assert.ok(store(reopened).state.tombstones['asset-a']); assert.ok(store(reopened).state.tombstones['asset-b']);
 });
 
-test('2723 C3: schema/precondition and partial persistence failures preserve all state and recover prior snapshot', async t => {
+test('Smooth rebuild C3: schema/precondition and partial persistence failures preserve all state and recover prior snapshot', async t => {
   const dataDir = scratch(t); const gw = await seed(t, {dataDir}); await candidate(gw); await mutation(gw, 'useNewAccountVersion');
   await candidate(gw, 'second-candidate'); await put(gw, 'asset-a', asset('current')); await remove(gw, 'asset-b');
   await store(gw).flush();
@@ -243,7 +243,7 @@ test('2723 C3: schema/precondition and partial persistence failures preserve all
   assert.deepEqual(await items(committed, undefined, 'Title'), [{Title: 'current'}]);
 });
 
-test('2723 C4: no-candidate accept and retries retain every source and saved CMS rollback', async t => {
+test('Smooth rebuild C4: no-candidate accept and retries retain every source and saved CMS rollback', async t => {
   const gw = await seed(t); const before = snapshot(gw);
   await mutation(gw, 'useNewAccountVersion'); assert.equal(snapshot(gw), before);
   await candidate(gw); await mutation(gw, 'useNewAccountVersion'); const accepted = snapshot(gw);
@@ -251,7 +251,7 @@ test('2723 C4: no-candidate accept and retries retain every source and saved CMS
   assert.deepEqual(await ids(gw, 'ArticlePage'), ['new-page']); assert.equal((await items(gw)).length, 2);
 });
 
-test('2723 C5: default-only rebuild/query-new/accept/revert/abandon retain replacement semantics', async t => {
+test('Smooth rebuild C5: default-only rebuild/query-new/accept/revert/abandon retain replacement semantics', async t => {
   const gw = await gateway(t); await types(gw, 'default', MODEL); await put(gw, 'old-page', page('old-page'));
   await candidate(gw); assert.deepEqual(await ids(gw, 'ArticlePage', {headers: QUERY_NEW}), ['new-page']);
   assert.deepEqual(await ids(gw, 'ArticlePage'), ['old-page']); await mutation(gw, 'useNewAccountVersion');
@@ -261,7 +261,7 @@ test('2723 C5: default-only rebuild/query-new/accept/revert/abandon retain repla
   assert.deepEqual(await ids(gw, '_Content', {headers: QUERY_NEW}), []);
 });
 
-for (const restart of [false, true]) test(`2723 R1: pre-schema DAM survives CMS accept/revert (restart=${restart})`, async t => {
+for (const restart of [false, true]) test(`Smooth rebuild R1: pre-schema DAM survives CMS accept/revert (restart=${restart})`, async t => {
   const dataDir = scratch(t); let gw = await gateway(t, {dataDir});
   await types(gw, 'default', MODEL);
   await put(gw, 'old-page', page('old-page'));
@@ -281,7 +281,7 @@ for (const restart of [false, true]) test(`2723 R1: pre-schema DAM survives CMS 
   assert.deepEqual(await items(gw, undefined, 'Title'), [{Title: 'after-schema'}]);
 });
 
-for (const mode of ['types', 'reset']) test(`2723 R2: pending external ${mode} preserves live DAM and rollback`, async t => {
+for (const mode of ['types', 'reset']) test(`Smooth rebuild R2: pending external ${mode} preserves live DAM and rollback`, async t => {
   const gw = await seed(t); await candidate(gw); await mutation(gw, 'useNewAccountVersion');
   await candidate(gw, 'next-page');
   await types(gw, 'cmp', CMP, NEW); await put(gw, 'staged-asset', asset('staged'), NEW);
@@ -303,7 +303,7 @@ for (const mode of ['types', 'reset']) test(`2723 R2: pending external ${mode} p
   assert.deepEqual(await items(gw), before);
 });
 
-test('2723 R3: default wins concrete type clash on swap and content clear resets recorded owners', async t => {
+test('Smooth rebuild R3: default wins concrete type clash on swap and content clear resets recorded owners', async t => {
   const gw = await seed(t);
   const clashing = structuredClone(CMP);
   clashing.contentTypes.ArticlePage = structuredClone(MODEL.contentTypes.ArticlePage);
@@ -318,7 +318,7 @@ test('2723 R3: default wins concrete type clash on swap and content clear resets
   assert.equal(store(gw).state.owners['asset-a'], 'default');
 });
 
-test('2723 R4: persisted store.ndjson uses only 1.4.1-compatible record types while preserving owners across reload', async t => {
+test('Smooth rebuild R4: persisted store.ndjson uses only 1.4.1-compatible record types while preserving owners across reload', async t => {
   const dataDir = scratch(t);
   let gw = await seed(t, {dataDir});
   await candidate(gw, 'next-page');
@@ -332,7 +332,7 @@ test('2723 R4: persisted store.ndjson uses only 1.4.1-compatible record types wh
   assert.equal(store(gw).state.slots.old.owners['old-page'], 'default');
 });
 
-test('2723 R5: removing a clashing external source resolves ambiguous ownership and source reset clears stale owner markers', async t => {
+test('Smooth rebuild R5: removing a clashing external source resolves ambiguous ownership and source reset clears stale owner markers', async t => {
   const gw = await seed(t);
   await types(gw, 'conflict', CMP);
   await put(gw, 'ambiguous-asset', asset('ambiguous'));
@@ -351,7 +351,7 @@ test('2723 R5: removing a clashing external source resolves ambiguous ownership 
   assert.deepEqual(await ids(gw, 'ArticlePage'), ['asset-a']);
 });
 
-test('2723 R6: candidate unregistered/abstract documents promote, update, delete and revert cleanly alongside DAM', async t => {
+test('Smooth rebuild R6: candidate unregistered/abstract documents promote, update, delete and revert cleanly alongside DAM', async t => {
   const gw = await seed(t);
   await put(gw, 'legacy-keep', {__typename: 'UnregisteredKeep', v: 1});
   await put(gw, 'legacy-update', {__typename: 'Unregistered1', v: 1});
@@ -382,7 +382,7 @@ test('2723 R6: candidate unregistered/abstract documents promote, update, delete
   assert.equal((await items(gw)).length, 2);
 });
 
-test('2723 R7: rejected transition flushes prior writes and default claiming a shared type updates existing owner on re-index', async t => {
+test('Smooth rebuild R7: rejected transition flushes prior writes and default claiming a shared type updates existing owner on re-index', async t => {
   const dataDir = scratch(t);
   let gw = await seed(t, {dataDir});
   await candidate(gw, 'bad-candidate');

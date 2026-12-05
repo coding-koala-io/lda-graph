@@ -18,9 +18,9 @@ import {tenants, A, B, basic} from './tenant-helpers.js';
 import {quiet, gateway} from './helpers.js';
 
 // Entirely invented schema, content and credentials. No captured traffic or real service access.
-const SINGLE = 'synthetic-public-key-2681-only';
-const APP = 'synthetic-developer-app-2681';
-const SECRET = 'synthetic-developer-secret-2681-only';
+const SINGLE = 'synthetic-public-key-only';
+const APP = 'synthetic-developer-app';
+const SECRET = 'synthetic-developer-secret-only';
 const MODEL = effectiveModel({languages: ['en', 'sv'], contentTypes: {
   CopyPage: {contentType: ['_Content'], properties: {Heading: {type: 'String', searchable: true}, Related: {type: 'ContentReference'}, Image: {type: 'String'}, Body: {type: 'RichText'}}},
 }});
@@ -650,4 +650,14 @@ test('non-default pulled contentSource honours source-routed synonyms over defau
   fakeNow += 15 * 60 * 1000 + 1;
   assert.equal(clockStore.expirePrevious(), true);
   assert.equal(clockStore.state.slots.old, undefined);
+});
+
+test('required legal notice and documentation wording are present in README, PRIVACY, and LEGAL-NOTICE', async () => {
+  const readme = await readFile(new URL('../README.md', import.meta.url), 'utf8');
+  const privacy = await readFile(new URL('../PRIVACY.md', import.meta.url), 'utf8');
+  const legalNotice = await readFile(new URL('../LEGAL-NOTICE.md', import.meta.url), 'utf8');
+  assert.ok(readme.includes('Pulled data may include personal information. Keep it on an encrypted computer and delete it when the work ends.'));
+  assert.ok(privacy.includes("**Pull (off by default).** If you set up a remote and run a pull, the tool connects from your computer to the Optimizely service you name, using your own credentials, and makes read-only requests to copy that content to this computer. Nothing is sent to Coding Koalas Pty Ltd. Your credentials are not stored in the tool's files or logs. Pulled content stays in the tool's data folder until you delete it."));
+  assert.ok(legalNotice.includes("**Pulling from a real service.** You are responsible for having permission from the site owner to copy its content to your computer, and for following your Optimizely subscription terms. The pull only reads; it doesn't change anything on the real service."));
+  assert.ok(legalNotice.includes('Not affiliated with or endorsed by Optimizely.'));
 });
