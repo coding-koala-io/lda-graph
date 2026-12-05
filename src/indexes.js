@@ -19,6 +19,25 @@ function entries(record) {
   return result;
 }
 
+const hasEntry = (entries, path, value) => entries.some(([otherPath, otherValue]) =>
+  path === otherPath && (value === otherValue || (Number.isNaN(value) && Number.isNaN(otherValue))));
+
+const removals = new WeakMap();
+function deleteAndCompact(collection, key) {
+  if (!collection.delete(key) || collection.size < 1024) return collection;
+  const removed = (removals.get(collection) ?? 0) + 1;
+  // Reclaim deleted slots in large ordered hash tables as their keys churn.
+  // Rebuilding only after proportional churn keeps the work amortized.
+  if (removed >= Math.max(1024, collection.size / 4)) {
+    if (collection instanceof Map) return new Map(collection);
+    const compacted = new Set();
+    for (const value of collection) compacted.add(value);
+    return compacted;
+  }
+  removals.set(collection, removed);
+  return collection;
+}
+
 /** A docs container owns its index; slot swaps and replacement containers need no repair. */
 export function getIndex(docs) {
   let index = indexes.get(docs);
@@ -35,16 +54,29 @@ export function updateIndex(docs, id, before, after) {
   index.malformed.delete(id);
   if (after && !after.normalized) index.malformed.set(id, after);
   const mapFor = path => path === null ? index.byType : (index.byValue.get(path) ?? (index.byValue.set(path, new Map()), index.byValue.get(path)));
-  for (const [path, value] of entries(before)) {
+  const previous = entries(before), next = entries(after);
+  // Leave unchanged memberships alone. Deleting and re-adding the same keys
+  // consumes spare capacity in the ordered hash tables under publish churn.
+  for (const [path, value] of previous) {
+    if (hasEntry(next, path, value)) continue;
     const map = mapFor(path); const ids = map.get(value);
-    ids?.delete(id); if (!ids?.size) map.delete(value);
+    if (!ids) continue;
+    const remaining = deleteAndCompact(ids, id);
+    if (!remaining.size) {
+      const compacted = deleteAndCompact(map, value);
+      if (compacted !== map) {
+        if (path === null) index.byType = compacted;
+        else index.byValue.set(path, compacted);
+      }
+    } else if (remaining !== ids) map.set(value, remaining);
   }
-  index.idsUnindexed.delete(id);
   if (after && (blocked(after, '_id') || blocked(after, '_metadata.key'))) index.idsUnindexed.add(id);
-  if (!after) index.sequence.delete(id);
+  else index.idsUnindexed.delete(id);
+  if (!after) index.sequence = deleteAndCompact(index.sequence, id);
   else {
     if (!index.sequence.has(id)) index.sequence.set(id, index.next++);
-    for (const [path, value] of entries(after)) {
+    for (const [path, value] of next) {
+      if (hasEntry(previous, path, value)) continue;
       const map = mapFor(path);
       if (!map.has(value)) map.set(value, new Set());
       map.get(value).add(id);

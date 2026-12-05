@@ -8,10 +8,12 @@ const journalStatus = journal => journal?.errors ? 'CompletedWithErrors' : 'Comp
 function wireJob({ts, ogJobId, ...job}, store) {
   if (Array.isArray(job.details)) {
     job.details = job.details.map(detail => {
-      if (typeof detail?.id !== 'string') return detail;
-      const status = journalStatus(store.journal(detail.id));
+      const id = typeof detail?.id === 'string' ? detail.id : typeof detail?.Id === 'string' ? detail.Id : undefined;
+      if (!id) return detail;
+      const status = journalStatus(store.journal(id));
       return Object.hasOwn(detail, 'Status') ? {...detail, Status: status, status} : {...detail, status};
     });
+    if (Array.isArray(job.Details)) job.Details = job.details;
   }
   return job;
 }

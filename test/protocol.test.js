@@ -70,9 +70,79 @@ test('stream index/delete/delete_by_paths, ordered operations, journals and jobs
   assert.deepEqual((await request('/journal/indexing/job/status')).data, {id: 'job', status: 'Success', failingJournals: [], error: null, totalJournalIds: 1, succeededJournalIds: 1, failedJournalIds: 0, queuedJournalIds: 0});
   const detail = {id, Status: 'Processing'};
   await request('/journal/indexing', {method: 'POST', body: {id: 'cms12', Details: [detail]}});
-  assert.deepEqual((await request('/journal/indexing/cms12')).data.details, [{id, Status: 'Completed', status: 'Completed'}]);
+  const cms12Job = (await request('/journal/indexing/cms12')).data;
+  assert.deepEqual(cms12Job.details, [{id, Status: 'Completed', status: 'Completed'}]);
+  assert.deepEqual(cms12Job.Details, [{id, Status: 'Completed', status: 'Completed'}]);
   assert.equal((await request('/journal/indexing/missing/status')).status, 404);
   assert.equal((await request('/journal/stream/missing')).status, 404);
+});
+
+test('full and incremental sync jobs report finished per-journal statuses and accurate item counts', async t => {
+  const {request} = await gateway(t);
+  await request('/api/content/v3/types', {method: 'PUT', body: MODEL});
+
+  // 1. Full synchronization: multi-batch stream indexing registered with Processing journals.
+  const fullBatchA = await request('/_stream', {
+    method: 'POST',
+    body: ['full-1', 'full-2', 'full-3'].map(docId => index(docId, document({metadata: {key: docId}}))).join(''),
+  });
+  const fullBatchB = await request('/_stream', {
+    method: 'POST',
+    body: ['full-4', 'full-5'].map(docId => index(docId, document({metadata: {key: docId}}))).join(''),
+  });
+  const jA = fullBatchA.data.journalId;
+  const jB = fullBatchB.data.journalId;
+  await request('/journal/indexing', {
+    method: 'POST',
+    body: {id: 'full-sync-job', details: [{id: `stream/${jA}`, status: 'Processing'}, {id: jB, status: 'Processing'}]},
+  });
+  const fullJob = (await request('/journal/indexing/full-sync-job')).data;
+  assert.deepEqual(fullJob, {
+    id: 'full-sync-job',
+    details: [{id: `stream/${jA}`, status: 'Completed'}, {id: jB, status: 'Completed'}],
+  });
+  assert.deepEqual((await request('/journal/indexing/full-sync-job/status')).data, {
+    id: 'full-sync-job', status: 'Success', failingJournals: [], error: null,
+    totalJournalIds: 2, succeededJournalIds: 2, failedJournalIds: 0, queuedJournalIds: 0,
+  });
+  const streamA = (await request(`/journal/stream/stream/${jA}`)).data;
+  const streamB = (await request(`/journal/stream/${jB}`)).data;
+  assert.equal(streamA.status, 'Completed'); assert.equal(streamA.items.length, 3);
+  assert.equal(streamB.status, 'Completed'); assert.equal(streamB.items.length, 2);
+
+  // 2. Incremental (delta) synchronization: updates + deletions in batch 1, partial error in batch 2, CMS 12 PascalCase Details/Id/Status.
+  const deltaOk = (await request('/_stream', {
+    method: 'POST',
+    body: stream(
+      {index: {_id: 'full-1'}}, document({metadata: {key: 'full-1', displayName___searchable: 'Updated'}}),
+      {delete: {_id: 'full-2', _hardDeleted: true}},
+      {delete_by_paths: {_hardDeleted: true}}, {paths: [['_metadata.key', 'full-3']]},
+    ),
+  })).data.journalId;
+  const deltaErr = (await request('/_stream', {
+    method: 'POST',
+    body: stream({index: {_id: 'full-4'}}, document({metadata: {key: 'full-4'}}), 'malformed-delta-line'),
+  })).data.journalId;
+  await request('/journal/indexing', {
+    method: 'POST',
+    body: {id: 'delta-sync-job', Details: [{Id: deltaOk, Status: 'Processing'}, {Id: `stream/${deltaErr}`, Status: 'Processing'}]},
+  });
+  const deltaJob = (await request('/journal/indexing/delta-sync-job')).data;
+  assert.deepEqual(deltaJob.details, [
+    {Id: deltaOk, id: deltaOk, Status: 'Completed', status: 'Completed'},
+    {Id: `stream/${deltaErr}`, id: `stream/${deltaErr}`, Status: 'CompletedWithErrors', status: 'CompletedWithErrors'},
+  ]);
+  assert.deepEqual(deltaJob.Details, deltaJob.details);
+  assert.deepEqual((await request('/journal/indexing/delta-sync-job/status')).data, {
+    id: 'delta-sync-job', status: 'Error', failingJournals: [`stream/${deltaErr}`], error: null,
+    totalJournalIds: 2, succeededJournalIds: 1, failedJournalIds: 1, queuedJournalIds: 0,
+  });
+  const deltaStreamOk = (await request(`/journal/stream/${deltaOk}`)).data;
+  const deltaStreamErr = (await request(`/journal/stream/${deltaErr}`)).data;
+  assert.equal(deltaStreamOk.status, 'Completed');
+  assert.deepEqual(deltaStreamOk.items.map(i => i.index.Result), ['updated', 'deleted', 'deleted']);
+  assert.equal(deltaStreamErr.status, 'CompletedWithErrors');
+  assert.equal(deltaStreamErr.items.length, 2);
 });
 
 test('malformed stream recovers, missing source leaves next action intact, job reports Error', async t => {
